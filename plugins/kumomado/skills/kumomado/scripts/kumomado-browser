@@ -204,7 +204,7 @@ link() {
     waiting*)
       local code=${s#waiting }
       echo "approve: $code"
-      echo "The person opens Kumomado on their phone, taps + (top left) and types $code"
+      echo "The person opens Kumomado on their phone, taps Add a browser (the + at the end of the list) and types $code"
       echo "(or opens $RELAY/approve?code=$code on the phone). The code changes every 10 minutes."
       ;;
     *) echo "not connected yet: see tail $STATE/bridge.log (is $RELAY allowed by this environment's network policy?)"; return 1 ;;

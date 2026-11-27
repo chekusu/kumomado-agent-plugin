@@ -50,7 +50,7 @@ approve: ABCD-EFGH
 Give them the code and these steps:
 
 1. Install Kumomado on their iPhone and open it.
-2. Tap + (top left) and type the 8-character code. If they are not signed in yet, the same sheet signs them in with
+2. Tap "Add a browser" (the + at the end of the list) and type the 8-character code. If they are not signed in yet, the same sheet signs them in with
    their Chekusu account first (Apple, Google or email).
 3. Or open `https://api.kumomado.com/approve?code=ABCD-EFGH` on the phone: it opens the app with the code filled in.
 
