@@ -1019,9 +1019,54 @@ if (app.touch) {
 // fingers go back as real touches, and the app draws the address bar from `page` messages. VNC stays the fallback.
 let liveOffer = false, ws = null, liveFails = 0, livePage = null, liveShown = false, askNo = 0, resizeTimer = 0;
 const asks = new Map();
-const img = document.createElement("img");
-img.id = "live"; img.alt = ""; img.draggable = false;
+// Frames go on a canvas, each only once it is decoded: the last picture stays up until the next one is ready (an <img>
+// whose src changes can show nothing for a moment, which flickers). A blank frame right after a real one (the white
+// between two pages while one loads) is held back until the new page paints, the load ends, or a moment passes.
+const img = document.createElement("canvas");
+img.id = "live";
 img.style.cssText = "position:absolute;left:0;top:0;pointer-events:none;-webkit-user-drag:none";
+const pen = img.getContext("2d");
+const probe = document.createElement("canvas"); probe.width = probe.height = 16;
+const probePen = probe.getContext("2d", { willReadFrequently: true });
+let frameNo = 0, drawnReal = false, held = null, heldTimer = 0, heldSince = 0;
+const isBlank = (pic) => {
+  try {
+    probePen.drawImage(pic, 0, 0, 16, 16);
+    const d = probePen.getImageData(0, 0, 16, 16).data;
+    let lo = 765, hi = 0;
+    for (let i = 0; i < d.length; i += 4) { const v = d[i] + d[i + 1] + d[i + 2]; if (v < lo) lo = v; if (v > hi) hi = v; }
+    return hi - lo < 12;
+  } catch { return false; }
+};
+const paint = (f) => {
+  // 1:1 in CSS pixels at the size the frame was taken: while the page changes size (the keyboard opens, the phone
+  // turns) the old frame is cut or leaves a margin until the next one, never stretched.
+  if (img.width !== f.pic.naturalWidth || img.height !== f.pic.naturalHeight) { img.width = f.pic.naturalWidth; img.height = f.pic.naturalHeight; }
+  if (f.w && f.h) { img.style.width = f.w + "px"; img.style.height = f.h + "px"; }
+  pen.drawImage(f.pic, 0, 0);
+};
+const release = () => { clearTimeout(heldTimer); heldSince = 0; const f = held; held = null; if (f && liveOn) { paint(f); drawnReal = false; } };
+// The deadline counts from the first blank frame held: more blank frames or loading messages never push it further.
+const hold = (f, ms) => {
+  held = f;
+  const now = performance.now();
+  if (!heldSince) heldSince = now;
+  clearTimeout(heldTimer); heldTimer = setTimeout(release, Math.max(0, heldSince + ms - now));
+};
+const showFrame = (m) => {
+  const no = ++frameNo, pic = new Image();
+  const ack = () => liveSend({ t: "ack" });
+  const ready = pic.decode ? null : new Promise((resolve, reject) => { pic.onload = resolve; pic.onerror = reject; });
+  pic.src = "data:image/jpeg;base64," + m.data;
+  (ready || pic.decode()).then(() => {
+    if (no === frameNo && liveOn) {
+      const f = { pic, w: m.w, h: m.h };
+      if (isBlank(pic) && drawnReal) hold(f, livePage && livePage.loading ? 3000 : 400);
+      else { clearTimeout(heldTimer); held = null; heldSince = 0; paint(f); drawnReal = !isBlank(pic); }
+    }
+    ack();
+  }, ack);
+};
 const liveURL = new URL("live", location.href);
 liveURL.protocol = location.protocol === "https:" ? "wss:" : "ws:"; liveURL.search = ""; liveURL.hash = "";
 const liveSend = (m) => { if (ws && ws.readyState === 1) try { ws.send(JSON.stringify(m)); } catch {} };
@@ -1044,15 +1089,11 @@ function startLive() {
   me.onmessage = (event) => {
     let m; try { m = JSON.parse(event.data); } catch { return; }
     if (m.t === "frame") {
-      // 1:1 in CSS pixels at the size the frame was taken: while the page changes size (the keyboard opens, the
-      // phone turns) the old frame is cut or leaves a margin until the next one, never stretched.
-      if (m.w && m.h) { img.style.width = m.w + "px"; img.style.height = m.h + "px"; }
-      img.src = "data:image/jpeg;base64," + m.data;
-      const ack = () => liveSend({ t: "ack" });
-      img.decode ? img.decode().then(ack, ack) : ack();
+      showFrame(m);
       if (!liveShown) { liveShown = true; notice.hidden = true; tellApp({ type: "connected" }); }
     } else if (m.t === "page") {
       delete m.t; livePage = m; host = m.host; tell();
+      if (held) { if (m.loading) hold(held, 3000); else release(); }   // a blank page that finished loading is really blank
     } else if (m.t === "focus") {
       tellApp(m.editable ? { type: "keyboard", show: true, input: m.input || "text", ...(m.autocomplete ? { autocomplete: m.autocomplete } : {}), ...(m.enter ? { enter: m.enter } : {}) } : { type: "keyboard", show: false });
     } else if (m.t === "answer") {
@@ -1097,7 +1138,7 @@ function stopLive() {
   agentCursor.remove(); agentRing.remove(); clearTimeout(agentTimer);
   if (agentActive) { agentActive = false; tellApp({ type: "agent", active: false }); }
   const w = ws; ws = null; try { w && w.close(); } catch {}
-  img.remove(); img.removeAttribute("src");
+  img.remove(); img.width = img.height = 0; frameNo++; drawnReal = false; held = null; heldSince = 0; clearTimeout(heldTimer);
   screen.style.touchAction = app.touch ? "pinch-zoom" : "none";
   const meta = document.querySelector('meta[name="viewport"]');
   if (meta && app.touch) meta.content = "width=device-width,initial-scale=1,viewport-fit=cover";
