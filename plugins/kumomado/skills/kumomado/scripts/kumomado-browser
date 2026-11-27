@@ -21,7 +21,7 @@
 # KUMOMADO_RELAY (default https://api.kumomado.com), KUMOMADO_NAME (machine name, default <agent>-<8 letters>),
 # KUMOMADO_SCREEN (default 1280x800), KUMOMADO_CHROME (a Chrome or Chromium binary to use).
 set -o pipefail
-VERSION=0.3.0
+VERSION=0.4.0
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RELAY="${KUMOMADO_RELAY:-https://api.kumomado.com}"; RELAY="${RELAY%/}"
 if [ -n "$KUMOMADO_HOME" ]; then STATE="$KUMOMADO_HOME"; elif [ -d /workspace ] && [ -w /workspace ]; then STATE=/workspace/kumomado; else STATE="$HOME/.kumomado"; fi

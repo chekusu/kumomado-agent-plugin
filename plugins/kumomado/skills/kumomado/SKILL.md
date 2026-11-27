@@ -1,6 +1,6 @@
 ---
 name: kumomado
-description: Give yourself a real Chrome in your own Linux cloud environment that the person watches live on their phone in the Kumomado app and takes over to sign in. Use when a task needs a website (signing in, a dashboard, posting, a form), when your environment has no browser, or when the person asks for Kumomado.
+description: Use the person's own browsers in Kumomado (already signed in to their accounts, watched live on their phone) or start one in your own Linux cloud environment. Use when the person mentions Kumomado, when a task needs a website (signing in, a dashboard, posting, a form), or when your environment has no browser.
 ---
 
 # Kumomado: a browser the person can watch and take over
@@ -9,7 +9,27 @@ Many cloud environments have no browser, and many people do not know their agent
 a real Chrome next to you, the person sees it live on their phone (the Kumomado app), and when a site wants a password,
 a code or a CAPTCHA, they take over on the phone, sign in, and hand it back. You never see their password.
 
-Everything goes through `scripts/kumomado-browser` next to this file (in a plugin:
+## 0. Pick a browser yourself (the person's existing ones)
+
+The person may already have browsers in Kumomado (a Tokyo server, a cloud environment, …), each signed in to different
+sites. Do not ask them which one: if you have the Kumomado MCP tools (`browsers`, `browser_use`, …; the plugin
+connects `https://api.kumomado.com/mcp`, the person signs in with their Chekusu account once):
+
+1. `browsers` with `site` set to what the task needs (`github.com`, or the URL). It ranks them: browsers signed in to
+   that site first, then one with it open, then any online one. Use the first.
+2. `browser_use` on it: `{"browser":"<name>","action":"navigate","url":"…"}`, then `snapshot`, `click`, `type`, …
+3. When the page shows you are signed in, or that you are not, call `browser_signed_in` (`browser`, `site`,
+   `signed_in`), so the next task (yours or another agent's) picks right.
+4. When it wants a password, a code, a passkey or a CAPTCHA: `browser_handoff` (`browser`, `reason`) returns a link;
+   send it to the person with one line on what to do, then check `browser_handoff_status` every 10 to 30 seconds
+   until `done`, and take a snapshot.
+
+If `browsers` says there are none, none is online, or the person wants a browser in this environment, start one here
+(below). The one you start joins the same list.
+
+## Start a browser in this environment
+
+Everything here goes through `scripts/kumomado-browser` next to this file (in a plugin:
 `${CLAUDE_PLUGIN_ROOT}/skills/kumomado/scripts/kumomado-browser`). Below, `$KB` is that path. It needs Linux
 (Debian or Ubuntu) with root or sudo, Python 3 and curl. Talk to the person in the language they write to you in.
 

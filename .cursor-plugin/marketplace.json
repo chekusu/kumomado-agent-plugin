@@ -7,7 +7,7 @@
     {
       "name": "kumomado",
       "source": "plugins/kumomado",
-      "description": "A real Chrome in your agent's cloud environment that you watch live on your phone and take over to sign in."
+      "description": "Your own browsers, already signed in, for any agent: it picks the right one itself, you watch it live on your phone and take over to sign in."
     }
   ]
 }
