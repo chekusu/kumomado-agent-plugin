@@ -30,8 +30,9 @@ approve: ABCD-EFGH
 Give them the code and these steps:
 
 1. Install Kumomado on their iPhone and open it.
-2. Top right + → sign in with their Chekusu account (Google works).
-3. + → Approve a machine → type the code. Or open `https://api.kumomado.com/approve?code=ABCD-EFGH` on the phone.
+2. Tap + (top left) and type the 8-character code. If they are not signed in yet, the same sheet signs them in with
+   their Chekusu account first (Apple, Google or email).
+3. Or open `https://api.kumomado.com/approve?code=ABCD-EFGH` on the phone: it opens the app with the code filled in.
 
 Run `bash "$KB" link` until it says `connected` (the code changes every 10 minutes; give them the new one if it
 does). The browser now shows on their home screen under this machine's name; they tap it to watch.
@@ -61,8 +62,8 @@ When a page asks for a password, a one-time code, a passkey, a CAPTCHA, or anyth
 1. Leave the browser on that page.
 2. Run `bash "$KB" handoff "Sign in to GitHub" --timeout 900` (say what to do, in the person's language, one short
    sentence). It prints a `link:` (`https://api.kumomado.com/b/…`). Send that link to the person in your chat with
-   one line on what to do: tapping it opens this browser straight in the Kumomado app. Their home screen also marks
-   the browser **Needs you**.
+   one line on what to do: tapping it opens this browser straight in the Kumomado app. Their home screen also shows a
+   **Needs you** card for it.
 3. It returns when they hand the browser back (exit 0), when they decline (4), or at the timeout (3; run it again to
    keep waiting). Then take a snapshot and check that it worked before you go on.
 
