@@ -1,0 +1,2005 @@
+#!/usr/bin/env python3
+# cloud-browser bridge: the Sandbank takeover protocol (sandbank-agent spec/client-protocol.md sections 2-2.4) for the
+# cloud browser, so a phone app (Kumomado, or any Sandbank Agent product) drives it with touch, copy and paste, and fills
+# sign-ins. Single source: chekusu/accounts cloud-env/browser/bridge.py; cloud-browser fetches it by its sha256.
+#
+# It listens on 127.0.0.2:6083 behind vnc-gate, which only lets in the devices in CLOUD_BROWSER_VNC_DEVICES, so the
+# device is the credential (no token in the link). Everything is under /takeover/:
+#   GET  /takeover/            the page (noVNC + the app bridge)       GET  vnc/<file>  noVNC's files
+#   POST type {text}|{key}     typed with xdotool                      GET  focus       {editable}
+#   GET  status, GET/POST mode the site in front; phone or desktop     GET  clipboard   {text}
+#   GET/POST fill              one-time RSA keys (2.3), shared: true    POST end|done    nothing to hand back
+#   GET  snapshot              a small JPEG of the front tab (the app's home screen)
+#   GET  live (websocket)      touch-native mode (2.4): the browser as a phone at the phone's size, its frames, real touches
+# The websocket (vnc/websockify) goes straight to websockify; vnc-gate routes it.
+# With KUMOMADO_RELAY set, the same routes are also reached through the Kumomado relay (RelayClient below).
+# It is also Chrome's proxy on 127.0.0.1:6090, for "use my network" (EgressState below): the person's own device as
+# the browser's way online, switched at once from their app.
+# Secrets never go on a command line: plaintext only moves through pipes.
+import base64, hashlib, http.server, json, os, re, secrets, socket, socketserver, struct, subprocess, sys, threading, time
+from urllib.parse import urlparse
+from urllib.request import urlopen
+
+STATE = sys.argv[1] if len(sys.argv) > 1 else '/root/cloud-browser'
+NOVNC = '/usr/share/novnc'
+KEYS_DIR = '/run/cloud-browser/fill'
+DISPLAY = {'DISPLAY': ':99', 'PATH': os.environ.get('PATH', '/usr/bin:/bin')}
+CDP = 'http://127.0.0.1:9222'
+KEYS = {'Return', 'BackSpace', 'Tab', 'Escape', 'ctrl+a', 'ctrl+c', 'ctrl+x', 'ctrl+v', 'ctrl+z'}
+FILL_TTL = 120
+fill_keys = {}   # kid -> (path, origin, expires)
+lock = threading.Lock()
+
+
+def x(args, data=None, timeout=10):
+    return subprocess.run(args, input=data, capture_output=True, env=DISPLAY, timeout=timeout)
+
+
+def type_text(text):   # from stdin, never argv
+    x(['xdotool', 'type', '--clearmodifiers', '--delay', '8', '--file', '-'], text.encode(), timeout=60)
+
+
+def front_page():
+    try:
+        tabs = json.load(urlopen(CDP + '/json', timeout=3))
+    except Exception:
+        return None
+    for t in tabs:
+        if t.get('type') == 'page' and not t.get('url', '').startswith('devtools://'):
+            return t
+    return None
+
+
+def origin_of(url):
+    p = urlparse(url or '')
+    return f'{p.scheme}://{p.netloc}' if p.scheme in ('http', 'https') and p.hostname else None
+
+
+def cdp_eval(expression):
+    """Runtime.evaluate on the front tab, its value."""
+    answer = cdp_call('Runtime.evaluate', {'expression': expression, 'returnByValue': True})
+    return (answer or {}).get('result', {}).get('value')
+
+
+def cdp_call(method, params, timeout=4):
+    """One CDP command on the front tab over a short-lived minimal websocket client (stdlib only): its result, or None."""
+    page = front_page()
+    if not page or 'webSocketDebuggerUrl' not in page:
+        return None
+    u = urlparse(page['webSocketDebuggerUrl'])
+    s = socket.create_connection((u.hostname, u.port), timeout=timeout)
+    try:
+        key = base64.b64encode(os.urandom(16)).decode()
+        s.sendall(f'GET {u.path} HTTP/1.1\r\nHost: {u.netloc}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+                  f'Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n'.encode())
+        head = b''
+        while b'\r\n\r\n' not in head:
+            chunk = s.recv(4096)
+            if not chunk:
+                return None
+            head += chunk
+        rest = head.split(b'\r\n\r\n', 1)[1]
+        msg = json.dumps({'id': 1, 'method': method, 'params': params}).encode()
+        mask = os.urandom(4)
+        n = len(msg)
+        hdr = bytes([0x81]) + (bytes([0x80 | n]) if n < 126 else bytes([0xFE]) + struct.pack('>H', n))
+        s.sendall(hdr + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(msg)))
+        buf = rest
+        while True:
+            while len(buf) < 2:
+                buf += s.recv(65536)
+            ln, off = buf[1] & 0x7F, 2
+            if ln == 126:
+                while len(buf) < 4: buf += s.recv(65536)
+                ln, off = struct.unpack('>H', buf[2:4])[0], 4
+            elif ln == 127:
+                while len(buf) < 10: buf += s.recv(65536)
+                ln, off = struct.unpack('>Q', buf[2:10])[0], 10
+            while len(buf) < off + ln:
+                buf += s.recv(65536)
+            payload, buf = buf[off:off + ln], buf[off + ln:]
+            try:
+                answer = json.loads(payload)
+            except ValueError:
+                continue
+            if answer.get('id') == 1:
+                return answer.get('result')
+    except Exception:
+        return None
+    finally:
+        s.close()
+
+
+def snapshot():
+    """A small JPEG of the front tab for the app's home screen. Never brings a tab up or changes its emulation."""
+    # The clip is in page coordinates: start where the person has scrolled to, not at the top of the document.
+    view = cdp_eval('(v => v ? [v.pageLeft, v.pageTop, v.width, v.height] : [scrollX, scrollY, innerWidth, innerHeight])(window.visualViewport)')
+    if not (isinstance(view, list) and len(view) == 4 and all(isinstance(n, (int, float)) for n in view) and view[2] > 0 and view[3] > 0):
+        return None
+    x, y, w, h = view
+    scale = min(1.0, 480 / w)   # about 480px wide: a phone-width tile at 3x
+    shot = cdp_call('Page.captureScreenshot', {'format': 'jpeg', 'quality': 55, 'optimizeForSpeed': True,
+                                               'clip': {'x': x, 'y': y, 'width': w, 'height': h, 'scale': scale}}, timeout=6)
+    try:
+        return base64.b64decode(shot['data']) if shot and shot.get('data') else None
+    except (ValueError, TypeError):
+        return None
+
+
+EDITABLE = ("(() => { let e = document.activeElement; while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement;"
+            " if (!e) return false; if (e.isContentEditable) return true; if (e.tagName === 'TEXTAREA') return !e.readOnly && !e.disabled;"
+            " if (e.tagName !== 'INPUT') return false; const t = (e.type || 'text').toLowerCase();"
+            " return !e.readOnly && !e.disabled && !['button','checkbox','color','file','hidden','image','radio','range','reset','submit'].includes(t); })()")
+
+
+def screen_mode():
+    try:
+        w, h = open(os.path.join(STATE, 'screen')).read().strip().split('x')
+        return 'mobile' if int(w) < int(h) else 'desktop'
+    except Exception:
+        return 'desktop'
+
+
+switching = {'until': 0}
+
+
+def new_fill_key(origin):
+    os.makedirs(KEYS_DIR, mode=0o700, exist_ok=True)
+    now = time.time()
+    with lock:
+        for kid, (path, _, exp) in list(fill_keys.items()):
+            if exp <= now:
+                fill_keys.pop(kid, None)
+                try: os.remove(path)
+                except OSError: pass
+        while len(fill_keys) >= 4:
+            kid = min(fill_keys, key=lambda k: fill_keys[k][2])
+            try: os.remove(fill_keys.pop(kid)[0])
+            except OSError: pass
+    kid = secrets.token_urlsafe(12)
+    path = os.path.join(KEYS_DIR, kid + '.pem')
+    old = os.umask(0o077)
+    try:
+        subprocess.run(['openssl', 'genpkey', '-algorithm', 'RSA', '-pkeyopt', 'rsa_keygen_bits:2048', '-out', path], check=True, capture_output=True, timeout=20)
+    finally:
+        os.umask(old)
+    modulus = subprocess.run(['openssl', 'rsa', '-in', path, '-noout', '-modulus'], check=True, capture_output=True, timeout=10).stdout.decode().strip().split('=', 1)[1]
+    n = base64.urlsafe_b64encode(bytes.fromhex(modulus)).rstrip(b'=').decode()
+    expires = now + FILL_TTL
+    with lock:
+        fill_keys[kid] = (path, origin, expires)
+    return {'kid': kid, 'public_jwk': {'kty': 'RSA', 'n': n, 'e': 'AQAB', 'alg': 'RSA-OAEP-256', 'ext': True},
+            'expires_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(expires))}
+
+
+def open_fill(kid, ciphertext):
+    with lock:
+        entry = fill_keys.pop(kid, None)
+    if not entry:
+        return None
+    path, origin, expires = entry
+    try:
+        if expires <= time.time():
+            return None
+        out = subprocess.run(['openssl', 'pkeyutl', '-decrypt', '-inkey', path, '-pkeyopt', 'rsa_padding_mode:oaep',
+                              '-pkeyopt', 'rsa_oaep_md:sha256', '-pkeyopt', 'rsa_mgf1_md:sha256'],
+                             input=base64.b64decode(ciphertext), capture_output=True, timeout=10)
+        return (out.stdout.decode('utf-8'), origin) if out.returncode == 0 else None
+    finally:
+        try: os.remove(path)
+        except OSError: pass
+
+
+# ---------- touch-native mode (spec 2.4): the browser runs as a phone at the phone's size, over one CDP connection ----------
+# The page opens a websocket at /takeover/live. For as long as it is open the bridge holds its own CDP connection to
+# Chrome: the front tab emulates a phone with the page's size, its screencast frames go to the page, the page's touches
+# come back as real touch events. Closing the connection ends the emulation, so the agent's view is the desktop again.
+# CDP never leaves this process: the page speaks only the small JSON protocol below.
+#   page -> bridge  {"t":"hello","w":390,"h":700,"dpr":3}  {"t":"touch","type":"touchStart|touchMove|touchEnd|touchCancel","points":[{"x","y","id"}]}
+#                   {"t":"text","text"}  {"t":"key","key"}  {"t":"nav","op":"go|back|forward|reload|tab|new|close","text"|"id"}
+#                   {"t":"ask","id":1,"what":"selection"}  {"t":"ack"} (a frame was drawn)
+#   bridge -> page  {"t":"frame","data":<jpeg base64>,"w","h"}  {"t":"page",...}  {"t":"focus",...}  {"t":"answer","id","value"}
+IPHONE_UA = ('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) '
+             'Version/18.0 Mobile/15E148 Safari/604.1')
+FOCUS = ("(() => { let e = document.activeElement; while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement;"
+         " const ok = " + EDITABLE + "; if (!ok) return {editable: false};"
+         " const t = e.isContentEditable || e.tagName === 'TEXTAREA' ? 'text' : (e.type || 'text').toLowerCase();"
+         " return {editable: true, input: ['email','url','number','tel','search','password'].includes(t) ? t : 'text',"
+         " autocomplete: (e.getAttribute('autocomplete') || '').slice(0, 64) || null, enter: e.getAttribute('enterkeyhint') || null}; })()")
+SELECTION = "(() => { const s = String(window.getSelection() || ''); if (s) return s; const e = document.activeElement;" \
+            " return e && typeof e.selectionStart === 'number' ? e.value.slice(e.selectionStart, e.selectionEnd) : ''; })()"
+# xdotool-style names -> CDP key events (key, code, windowsVirtualKeyCode, text)
+CDP_KEYS = {'Return': ('Enter', 'Enter', 13, '\r'), 'BackSpace': ('Backspace', 'Backspace', 8, None),
+            'Tab': ('Tab', 'Tab', 9, None), 'Escape': ('Escape', 'Escape', 27, None),
+            'Left': ('ArrowLeft', 'ArrowLeft', 37, None), 'Right': ('ArrowRight', 'ArrowRight', 39, None),
+            'Up': ('ArrowUp', 'ArrowUp', 38, None), 'Down': ('ArrowDown', 'ArrowDown', 40, None)}
+# ctrl chords as editing commands, so they work whatever the platform's shortcuts are
+CDP_CHORDS = {'ctrl+a': 'selectAll', 'ctrl+c': 'copy', 'ctrl+x': 'cut', 'ctrl+v': 'paste', 'ctrl+z': 'undo'}
+NATIVE_KEYS = KEYS | {'Left', 'Right', 'Up', 'Down'}
+
+
+def ws_read(sock, buf=b''):
+    """One websocket message (text/binary; ping/close handled by the caller via opcode). Returns (opcode, payload, rest)."""
+    def need(n):
+        nonlocal buf
+        while len(buf) < n:
+            chunk = sock.recv(65536)
+            if not chunk:
+                raise ConnectionError('closed')
+            buf += chunk
+    message, opcode = b'', None
+    while True:
+        need(2)
+        fin, op, masked, ln = buf[0] & 0x80, buf[0] & 0x0F, buf[1] & 0x80, buf[1] & 0x7F
+        off = 2
+        if ln == 126:
+            need(4); ln, off = struct.unpack('>H', buf[2:4])[0], 4
+        elif ln == 127:
+            need(10); ln, off = struct.unpack('>Q', buf[2:10])[0], 10
+        if ln > 64 * 1024 * 1024:
+            raise ConnectionError('too big')
+        mask = None
+        if masked:
+            need(off + 4); mask, off = buf[off:off + 4], off + 4
+        need(off + ln)
+        payload, buf = buf[off:off + ln], buf[off + ln:]
+        if mask:
+            payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload)) if ln < 4096 else _unmask(payload, mask)
+        if op >= 8:   # control frames may come between fragments
+            return op, payload, buf
+        if op:
+            opcode = op
+        message += payload
+        if fin:
+            return opcode, message, buf
+
+
+def _unmask(payload, mask):
+    n = len(payload)
+    key = int.from_bytes((mask * (n // 4 + 1))[:n], 'big')
+    return (int.from_bytes(payload, 'big') ^ key).to_bytes(n, 'big')
+
+
+def ws_frame(data, opcode=1, mask=False):
+    n = len(data)
+    head = bytes([0x80 | opcode])
+    flag = 0x80 if mask else 0
+    head += bytes([flag | n]) if n < 126 else bytes([flag | 126]) + struct.pack('>H', n) if n < 65536 else bytes([flag | 127]) + struct.pack('>Q', n)
+    if mask:
+        key = os.urandom(4)
+        return head + key + _unmask(data, key)
+    return head + data
+
+
+class CDPConnection:
+    """One websocket to Chrome's browser endpoint, with flattened sessions. Calls block for their answer; events go to on_event."""
+
+    def __init__(self, on_event):
+        info = json.load(urlopen(CDP + '/json/version', timeout=3))
+        u = urlparse(info['webSocketDebuggerUrl'])
+        self.sock = socket.create_connection((u.hostname, u.port), timeout=10)
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.sock.sendall(f'GET {u.path} HTTP/1.1\r\nHost: {u.netloc}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+                          f'Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n'.encode())
+        head = b''
+        while b'\r\n\r\n' not in head:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise ConnectionError('cdp handshake')
+            head += chunk
+        self.buf = head.split(b'\r\n\r\n', 1)[1]
+        self.sock.settimeout(None)
+        self.on_event, self.next_id, self.waiting, self.wlock, self.closed = on_event, 0, {}, threading.Lock(), False
+        threading.Thread(target=self._reader, daemon=True).start()
+
+    def _reader(self):
+        try:
+            while True:
+                op, payload, self.buf = ws_read(self.sock, self.buf)
+                if op == 8:
+                    break
+                if op != 1:
+                    continue
+                msg = json.loads(payload)
+                if 'id' in msg:
+                    slot = self.waiting.pop(msg['id'], None)
+                    if slot:
+                        slot[1].append(msg); slot[0].set()
+                else:
+                    try: self.on_event(msg.get('method'), msg.get('params') or {}, msg.get('sessionId'))
+                    except Exception as e: sys.stderr.write(f'bridge: live event: {e!r}\n')
+        except Exception:
+            pass
+        self.closed = True
+        for ev, box in list(self.waiting.values()):
+            ev.set()
+        self.on_event('closed', {}, None)
+
+    def call(self, method, params=None, session=None, timeout=10, wait=True):
+        if self.closed:
+            raise ConnectionError('cdp closed')
+        with self.wlock:
+            self.next_id += 1
+            mid = self.next_id
+            slot = (threading.Event(), [])
+            if wait:
+                self.waiting[mid] = slot
+            msg = {'id': mid, 'method': method, 'params': params or {}}
+            if session:
+                msg['sessionId'] = session
+            self.sock.sendall(ws_frame(json.dumps(msg).encode(), mask=True))
+        if not wait:
+            return None
+        if not slot[0].wait(timeout) or not slot[1]:
+            self.waiting.pop(mid, None)
+            raise TimeoutError(method)
+        answer = slot[1][0]
+        if 'error' in answer:
+            raise RuntimeError(f"{method}: {answer['error'].get('message')}")
+        return answer.get('result', {})
+
+    def close(self):
+        self.closed = True
+        try: self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError: pass
+        try: self.sock.close()
+        except OSError: pass
+
+
+def search_or_url(text):
+    text = (text or '').strip()[:2048]
+    if not text:
+        return None
+    p = urlparse(text)
+    if p.scheme in ('http', 'https') and p.netloc:
+        return text
+    if p.scheme and p.scheme not in ('http', 'https') and '.' not in p.scheme and not re.match(r'^[\w.-]+:\d', text):
+        return None   # javascript:, file:, chrome:, data: never open
+    if ' ' not in text and re.match(r'^(localhost|[\w-]+(\.[\w-]+)+|\d{1,3}(\.\d{1,3}){3})(:\d+)?([/?#].*)?$', text):
+        return 'https://' + text
+    from urllib.parse import quote_plus
+    return 'https://www.google.com/search?q=' + quote_plus(text)
+
+
+live_lock = threading.Lock()
+live_current = {'session': None}
+
+
+# Shared screen (spec 2.5): the assistant's own input in the page, seen from an isolated world. Input from the page's
+# own connection is the person's and is left out by time (PERSON_WINDOW after each touch, key or text).
+OBSERVER = r"""(() => {
+  if (window !== top || window.__sbObserved) return; window.__sbObserved = 1;
+  let last = 0;
+  const send = (a, x, y) => { try { __sbAgent(JSON.stringify({ a, x: Math.round(x), y: Math.round(y) })); } catch (e) {} };
+  const at = (el) => { const r = el.getBoundingClientRect(); return [r.left + r.width / 2, r.top + Math.min(r.height / 2, 20)]; };
+  addEventListener("mousemove", (e) => { if (!e.isTrusted) return; const n = Date.now(); if (n - last < 60) return; last = n; send("move", e.clientX, e.clientY); }, true);
+  addEventListener("mousedown", (e) => { if (e.isTrusted) send("click", e.clientX, e.clientY); }, true);
+  addEventListener("wheel", (e) => { if (e.isTrusted) send("scroll", e.clientX, e.clientY); }, { capture: true, passive: true });
+  const typing = (e) => { if (!e.isTrusted) return; const t = document.activeElement; if (t && t !== document.body) send("type", ...at(t)); };
+  addEventListener("keydown", typing, true); addEventListener("beforeinput", typing, true);
+})()"""
+PERSON_WINDOW = 1.0
+SCREENCAST_QUALITY = 82   # frames at the phone's full pixel ratio: text must be as sharp as the phone's own browser
+AGENT_TAB_S = 15
+
+
+class LiveSession:
+    """One page in touch-native mode. Only one at a time: a new one ends the old one."""
+
+    def __init__(self, sock, buf):
+        self.sock, self.buf, self.out = sock, buf, threading.Lock()
+        self.cdp = None
+        self.target = self.session = None
+        self.size = None
+        self.frame_waiting = None   # the newest frame not sent yet (the page acks each one it draws)
+        self.page_busy = False
+        self.alive = True
+        self.state = {}
+        self.last_sent_state = None
+        self.person_at = 0.0         # the person's last touch, key or text (shared screen, spec 2.5)
+        self.agent_tabs = {}         # tabs the assistant changed lately: target id -> time
+
+    # ---- to the page ----
+    def send(self, obj):
+        data = ws_frame(json.dumps(obj, separators=(',', ':')).encode())
+        with self.out:
+            self.sock.sendall(data)
+
+    # ---- CDP side ----
+    def on_event(self, method, params, session):
+        if method == 'closed':
+            if self.alive:
+                self.stop()
+            return
+        if method == 'Page.screencastFrame' and session == self.session:
+            try: self.cdp.call('Page.screencastFrameAck', {'sessionId': params['sessionId']}, session, wait=False)
+            except Exception: pass
+            m = params.get('metadata') or {}
+            frame = {'t': 'frame', 'data': params['data'], 'w': m.get('deviceWidth'), 'h': m.get('deviceHeight')}
+            with self.out:
+                busy = self.page_busy
+                self.page_busy = True
+                if busy:
+                    self.frame_waiting = frame
+                    return
+            self.send(frame)
+        elif method == 'Runtime.bindingCalled' and session == self.session and params.get('name') == '__sbAgent':
+            if time.time() - self.person_at < PERSON_WINDOW:
+                return
+            try:
+                a = json.loads(params.get('payload') or '{}')
+                if a.get('a') in ('move', 'click', 'type', 'scroll'):
+                    self.send({'t': 'agent', 'action': a['a'], 'x': int(a.get('x', 0)), 'y': int(a.get('y', 0)), 'tab': self.target})
+            except (ValueError, TypeError, OSError):
+                pass
+        elif method in ('Target.targetCreated', 'Target.targetInfoChanged', 'Target.targetDestroyed'):
+            # The person only works in the tab in front: another tab that loads or changes is the assistant's.
+            tid = (params.get('targetInfo') or {}).get('targetId') or params.get('targetId')
+            if method != 'Target.targetDestroyed' and tid and tid != self.target and self.session:
+                self.agent_tabs[tid] = time.time()
+            threading.Thread(target=self.push_state, daemon=True).start()
+            if method == 'Target.targetDestroyed' and params.get('targetId') == self.target:
+                threading.Thread(target=self.follow_front, daemon=True).start()
+        elif method == 'Target.detachedFromTarget' and params.get('sessionId') == self.session:
+            self.session = None
+            threading.Thread(target=self.follow_front, daemon=True).start()
+        elif session == self.session and method in ('Page.frameNavigated', 'Page.navigatedWithinDocument', 'Page.loadEventFired',
+                                                    'Page.frameStartedLoading', 'Page.frameStoppedLoading'):
+            if method == 'Page.frameStartedLoading':
+                self.state['loading'] = True
+            if method in ('Page.loadEventFired', 'Page.frameStoppedLoading'):
+                self.state['loading'] = False
+            threading.Thread(target=self.push_state, daemon=True).start()
+        elif session == self.session and method == 'Page.windowOpen':
+            threading.Thread(target=self.follow_front, args=(1.0,), daemon=True).start()
+
+    def pages(self):
+        infos = self.cdp.call('Target.getTargets').get('targetInfos', [])
+        return [t for t in infos if t.get('type') == 'page' and not t.get('url', '').startswith(('devtools://', 'chrome-extension://'))]
+
+    def attach(self, target_id):
+        old = self.session
+        self.session, self.target = None, target_id
+        self.agent_tabs.pop(target_id, None)
+        if old:
+            try: self.cdp.call('Target.detachFromTarget', {'sessionId': old})
+            except Exception: pass
+        session = self.cdp.call('Target.attachToTarget', {'targetId': target_id, 'flatten': True})['sessionId']
+        self.session = session
+        w, h, dpr = self.size
+        call = lambda m, p=None: self.cdp.call(m, p, session)
+        call('Page.enable')
+        call('Emulation.setDeviceMetricsOverride', {'width': w, 'height': h, 'deviceScaleFactor': dpr, 'mobile': True,
+                                                     'screenWidth': w, 'screenHeight': h})
+        call('Emulation.setTouchEmulationEnabled', {'enabled': True, 'maxTouchPoints': 5})
+        call('Emulation.setEmitTouchEventsForMouse', {'enabled': False})
+        call('Network.setUserAgentOverride', {'userAgent': IPHONE_UA, 'platform': 'iPhone'})
+        try:
+            call('Runtime.enable')
+            call('Runtime.addBinding', {'name': '__sbAgent', 'executionContextName': 'sbshared'})
+            call('Page.addScriptToEvaluateOnNewDocument', {'source': OBSERVER, 'worldName': 'sbshared', 'runImmediately': True})
+        except Exception as e:
+            sys.stderr.write(f'bridge: live observer: {e!r}\n')
+        try: self.cdp.call('Target.activateTarget', {'targetId': target_id})
+        except Exception: pass
+        call('Page.startScreencast', {'format': 'jpeg', 'quality': SCREENCAST_QUALITY, 'maxWidth': int(w * dpr), 'maxHeight': int(h * dpr), 'everyNthFrame': 1})
+        self.state['loading'] = False
+        self.push_state()
+
+    def follow_front(self, delay=0.3):
+        time.sleep(delay)
+        if not self.alive:
+            return
+        try:
+            pages = self.pages()
+            if not pages:
+                t = self.cdp.call('Target.createTarget', {'url': 'about:blank'})['targetId']
+                return self.attach(t)
+            ids = [p['targetId'] for p in pages]
+            if self.session and self.target in ids and pages[0]['targetId'] == self.target:
+                return
+            # The newest page an opener just made comes first in getTargets; otherwise keep ours if it is still there.
+            front = pages[0]['targetId'] if delay >= 1.0 or self.target not in ids else self.target
+            if front != self.target or not self.session:
+                self.attach(front)
+        except Exception as e:
+            sys.stderr.write(f'bridge: live follow: {e!r}\n')
+
+    def push_state(self):
+        if not self.alive or not self.cdp:
+            return
+        try:
+            pages = self.pages()
+            front = next((p for p in pages if p['targetId'] == self.target), None)
+            back = forward = False
+            if self.session:
+                hist = self.cdp.call('Page.getNavigationHistory', None, self.session)
+                i, entries = hist.get('currentIndex', 0), hist.get('entries', [])
+                back, forward = i > 0, i < len(entries) - 1
+            url = (front or {}).get('url', '')
+            host = urlparse(url).hostname if origin_of(url) else None
+            state = {'t': 'page', 'native': True, 'url': url[:2048], 'title': (front or {}).get('title', '')[:200],
+                     'host': re.sub(r'^www\.', '', host) if host else None, 'loading': bool(self.state.get('loading')),
+                     'canGoBack': back, 'canGoForward': forward,
+                     'tabs': [{'id': p['targetId'], 'title': p.get('title', '')[:200], 'url': p.get('url', '')[:2048],
+                               'active': p['targetId'] == self.target,
+                               **({'agent': True} if time.time() - self.agent_tabs.get(p['targetId'], 0) < AGENT_TAB_S else {})}
+                              for p in pages[:20]]}
+            if state != self.last_sent_state:
+                self.last_sent_state = state
+                self.send(state)
+        except Exception as e:
+            sys.stderr.write(f'bridge: live state: {e!r}\n')
+
+    def evaluate(self, expression):
+        r = self.cdp.call('Runtime.evaluate', {'expression': expression, 'returnByValue': True}, self.session)
+        return r.get('result', {}).get('value')
+
+    def key(self, name):
+        s = self.session
+        if name in CDP_CHORDS:
+            cmd = CDP_CHORDS[name]
+            if cmd == 'copy':
+                return   # the app reads the selection itself (ask "selection"); nothing to do on the device
+            if cmd == 'selectAll':
+                self.cdp.call('Input.dispatchKeyEvent', {'type': 'rawKeyDown', 'key': 'a', 'code': 'KeyA', 'windowsVirtualKeyCode': 65,
+                                                        'modifiers': 2, 'commands': ['selectAll']}, s)
+                self.cdp.call('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': 'a', 'code': 'KeyA', 'windowsVirtualKeyCode': 65, 'modifiers': 2}, s)
+                return
+            letter = {'cut': 'x', 'paste': 'v', 'undo': 'z'}[cmd]
+            self.cdp.call('Input.dispatchKeyEvent', {'type': 'rawKeyDown', 'key': letter, 'code': 'Key' + letter.upper(),
+                                                    'windowsVirtualKeyCode': ord(letter.upper()), 'modifiers': 2, 'commands': [cmd]}, s)
+            self.cdp.call('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': letter, 'code': 'Key' + letter.upper(),
+                                                    'windowsVirtualKeyCode': ord(letter.upper()), 'modifiers': 2}, s)
+            return
+        key, code, vk, text = CDP_KEYS[name]
+        down = {'type': 'keyDown' if text else 'rawKeyDown', 'key': key, 'code': code, 'windowsVirtualKeyCode': vk}
+        if text:
+            down['text'] = text
+        self.cdp.call('Input.dispatchKeyEvent', down, s)
+        self.cdp.call('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': key, 'code': code, 'windowsVirtualKeyCode': vk}, s)
+
+    def focus_later(self, delay):
+        def run():
+            time.sleep(delay)
+            if not self.alive or not self.session:
+                return
+            try:
+                info = self.evaluate(FOCUS) or {'editable': False}
+                self.send({'t': 'focus', **info})
+            except Exception:
+                pass
+        threading.Thread(target=run, daemon=True).start()
+
+    def nav(self, op, msg):
+        s = self.session
+        if op == 'go':
+            url = search_or_url(msg.get('text'))
+            if not url:
+                return False
+            self.cdp.call('Page.navigate', {'url': url}, s)
+        elif op in ('back', 'forward'):
+            hist = self.cdp.call('Page.getNavigationHistory', None, s)
+            i = hist.get('currentIndex', 0) + (-1 if op == 'back' else 1)
+            entries = hist.get('entries', [])
+            if not 0 <= i < len(entries):
+                return False
+            self.cdp.call('Page.navigateToHistoryEntry', {'entryId': entries[i]['id']}, s)
+        elif op == 'reload':
+            self.cdp.call('Page.reload', {}, s)
+        elif op == 'tab':
+            tid = msg.get('id')
+            if not any(p['targetId'] == tid for p in self.pages()):
+                return False
+            self.attach(tid)
+        elif op == 'new':
+            tid = self.cdp.call('Target.createTarget', {'url': 'about:blank'})['targetId']
+            self.attach(tid)
+            self.agent_tabs.pop(tid, None)
+        elif op == 'close':
+            tid = msg.get('id')
+            pages = self.pages()
+            if not any(p['targetId'] == tid for p in pages):
+                return False
+            if len(pages) == 1:
+                self.cdp.call('Target.createTarget', {'url': 'about:blank'})
+            self.cdp.call('Target.closeTarget', {'targetId': tid})
+            if tid == self.target:
+                self.follow_front(0.5)
+        else:
+            return False
+        threading.Thread(target=self.push_state, daemon=True).start()
+        return True
+
+    def handle(self, msg):
+        t = msg.get('t')
+        if t == 'hello':
+            try:
+                w, h = int(msg.get('w')), int(msg.get('h'))
+                dpr = float(msg.get('dpr') or 2)
+            except (TypeError, ValueError):
+                return
+            size = (max(200, min(w, 1600)), max(200, min(h, 2400)), max(1.0, min(dpr, 3.0)))
+            first = self.size is None
+            self.size = size
+            if first:
+                self.cdp = CDPConnection(self.on_event)
+                self.cdp.call('Target.setDiscoverTargets', {'discover': True})
+                pages = self.pages()
+                front = front_page()
+                tid = front['id'] if front and any(p['targetId'] == front['id'] for p in pages) else (pages[0]['targetId'] if pages else None)
+                if not tid:
+                    tid = self.cdp.call('Target.createTarget', {'url': 'about:blank'})['targetId']
+                self.attach(tid)
+            elif self.session:
+                w, h, dpr = size
+                self.cdp.call('Emulation.setDeviceMetricsOverride', {'width': w, 'height': h, 'deviceScaleFactor': dpr, 'mobile': True,
+                                                                     'screenWidth': w, 'screenHeight': h}, self.session)
+                self.cdp.call('Page.stopScreencast', None, self.session)
+                self.cdp.call('Page.startScreencast', {'format': 'jpeg', 'quality': SCREENCAST_QUALITY, 'maxWidth': int(w * dpr), 'maxHeight': int(h * dpr)}, self.session)
+            return
+        if not self.session:
+            return
+        if t == 'ack':
+            with self.out:
+                frame, self.frame_waiting = self.frame_waiting, None
+                self.page_busy = frame is not None
+            if frame:
+                self.send(frame)
+        elif t == 'touch':
+            self.person_at = time.time()
+            kind = msg.get('type')
+            if kind not in ('touchStart', 'touchMove', 'touchEnd', 'touchCancel'):
+                return
+            points = [{'x': float(p['x']), 'y': float(p['y']), 'id': int(p.get('id', 0)), 'radiusX': 8, 'radiusY': 8, 'force': 1}
+                      for p in (msg.get('points') or [])[:5]]
+            if kind == 'touchStart':
+                # Input only reaches a tab that is in front; another client (the assistant) may have brought another up.
+                try: self.cdp.call('Page.bringToFront', None, self.session, wait=False)
+                except Exception: pass
+            # Never wait: a renderer that holds a touch must not stall the page's other messages.
+            self.cdp.call('Input.dispatchTouchEvent', {'type': kind, 'touchPoints': points}, self.session, wait=False)
+            if kind == 'touchEnd':
+                self.focus_later(0.35)
+        elif t == 'text':
+            text = msg.get('text')
+            if isinstance(text, str) and 0 < len(text) <= 10000:
+                self.person_at = time.time()
+                self.cdp.call('Input.insertText', {'text': text}, self.session)
+        elif t == 'key':
+            if msg.get('key') in NATIVE_KEYS:
+                self.person_at = time.time()
+                self.key(msg['key'])
+                if msg['key'] in ('Return', 'Tab'):
+                    self.focus_later(0.5)
+        elif t == 'nav':
+            ok = self.nav(msg.get('op'), msg)
+            if msg.get('ask'):
+                self.send({'t': 'answer', 'id': msg['ask'], 'value': bool(ok)})
+        elif t == 'ask':
+            value = None
+            if msg.get('what') == 'selection':
+                value = self.evaluate(SELECTION) or None
+            self.send({'t': 'answer', 'id': msg.get('ask'), 'value': value})
+
+    def run(self):
+        with live_lock:
+            old = live_current['session']
+            live_current['session'] = self
+        if old:
+            old.stop()
+        try:
+            while self.alive:
+                op, payload, self.buf = ws_read(self.sock, self.buf)
+                if op == 8:
+                    break
+                if op == 9:
+                    with self.out: self.sock.sendall(ws_frame(payload, 10))
+                    continue
+                if op != 1:
+                    continue
+                try:
+                    msg = json.loads(payload)
+                    if isinstance(msg, dict):
+                        self.handle(msg)
+                except (ValueError, KeyError, TypeError, RuntimeError, TimeoutError) as e:
+                    sys.stderr.write(f'bridge: live: {e!r}\n')
+        except Exception as e:
+            if self.alive: sys.stderr.write(f'bridge: live ended: {e!r}\n')
+        finally:
+            self.stop()
+
+    def stop(self):
+        if not self.alive:
+            return
+        self.alive = False
+        with live_lock:
+            if live_current['session'] is self:
+                live_current['session'] = None
+        if self.cdp:
+            self.cdp.close()   # the emulation and the screencast end with the connection
+        try: self.sock.close()
+        except OSError: pass
+
+
+def native_available():
+    try:
+        return bool(json.load(urlopen(CDP + '/json/version', timeout=2)).get('webSocketDebuggerUrl'))
+    except Exception:
+        return False
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.0'   # one request per connection: vnc-gate routes each connection by its first line
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write('bridge: ' + (fmt % args) + '\n')
+
+    def reply(self, code, body, kind='application/json'):
+        data = body if isinstance(body, bytes) else (json.dumps(body) if kind == 'application/json' else body).encode()
+        self.send_response(code)
+        self.send_header('Content-Type', kind)
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        self.end_headers()
+        self.wfile.write(data)
+
+    def body(self):
+        n = int(self.headers.get('Content-Length') or 0)
+        if n > 16384:
+            return None
+        try:
+            return json.loads(self.rfile.read(n) or b'{}')
+        except ValueError:
+            return None
+
+    def route(self):
+        path = urlparse(self.path).path
+        return path[len('/takeover/'):] if path.startswith('/takeover/') else None
+
+    def do_GET(self):
+        r = self.route()
+        if r is None:
+            return self.reply(404, {'error': 'not found'})
+        if r == '':
+            return self.reply(200, PAGE, 'text/html; charset=utf-8')
+        if r.startswith('vnc/'):
+            rel = os.path.normpath(r[4:])
+            full = os.path.join(NOVNC, rel)
+            if rel.startswith('..') or not os.path.isfile(full):
+                return self.reply(404, {'error': 'not found'})
+            kind = 'text/javascript' if full.endswith('.js') else 'text/css' if full.endswith('.css') else 'application/octet-stream'
+            return self.reply(200, open(full, 'rb').read(), kind)
+        if r == 'focus':
+            return self.reply(200, {'editable': cdp_eval(EDITABLE) is True})
+        if r == 'snapshot':
+            shot = snapshot()
+            return self.reply(200, shot, 'image/jpeg') if shot else self.reply(503, {'error': 'no page to show', 'code': 'unavailable'})
+        if r == 'live':
+            return self.live()
+        if r == 'status':
+            page = front_page()
+            host = urlparse(page['url']).hostname if page and origin_of(page.get('url')) else None
+            return self.reply(200, {'host': re.sub(r'^www\.', '', host) if host else None, 'mode': screen_mode(), 'switching': time.time() < switching['until'],
+                                    'native': native_available(), 'shared': native_available(), 'egress': EGRESS.view()})
+        if r == 'mode':
+            return self.reply(200, {'mode': screen_mode(), 'switching': time.time() < switching['until']})
+        if r == 'clipboard':
+            out = x(['timeout', '3', 'xclip', '-o', '-selection', 'clipboard'], timeout=6)
+            text = out.stdout[:100000].decode('utf-8', 'replace') if out.returncode == 0 else ''
+            return self.reply(200, {'text': text or None})
+        if r == 'fill':
+            page = front_page()
+            origin = origin_of(page.get('url')) if page else None
+            if not origin or not origin.startswith('https://'):
+                return self.reply(409, {'error': 'the browser is not on an https site', 'code': 'unknown_site'})
+            # shared: the agent in this container can run commands next to the browser (spec 2.3).
+            return self.reply(200, {'purpose': 'takeover_fill', 'origin': origin, 'shared': True, **new_fill_key(origin)})
+        return self.reply(404, {'error': 'not found'})
+
+    def live(self):
+        # The touch-native websocket (spec 2.4). vnc-gate pipes the whole connection here.
+        key = self.headers.get('Sec-WebSocket-Key')
+        if (self.headers.get('Upgrade') or '').lower() != 'websocket' or not key:
+            return self.reply(400, {'error': 'websocket only'})
+        accept = base64.b64encode(hashlib.sha1((key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
+        self.wfile.write(('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+                          f'Sec-WebSocket-Accept: {accept}\r\n\r\n').encode())
+        self.wfile.flush()
+        self.connection.settimeout(None)
+        self.close_connection = True
+        LiveSession(self.connection, b'').run()
+
+    def do_POST(self):
+        r = self.route()
+        data = self.body()
+        if r is None or data is None:
+            return self.reply(400, {'error': 'bad request'})
+        if r == 'type':
+            if 'key' in data:
+                if data['key'] not in KEYS:
+                    return self.reply(400, {'error': 'unknown key', 'code': 'bad_request'})
+                x(['xdotool', 'key', '--clearmodifiers', data['key']])
+                return self.reply(200, {'ok': True})
+            text = data.get('text')
+            if not isinstance(text, str) or len(text) > 10000:
+                return self.reply(400, {'error': 'text is required', 'code': 'bad_request'})
+            type_text(text)
+            return self.reply(200, {'ok': True})
+        if r == 'mode':
+            target = data.get('mode')
+            if target not in ('mobile', 'desktop'):
+                return self.reply(400, {'error': 'mode must be mobile or desktop', 'code': 'bad_request'})
+            switching['until'] = time.time() + 20
+            # Chrome restarts at the new size (phone: a phone's user agent); logins stay. The page's screen reconnects.
+            subprocess.Popen(['cloud-browser', 'phone' if target == 'mobile' else 'desktop'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            return self.reply(202, {'switching': True})
+        if r == 'fill':
+            kid, ciphertext, then = data.get('kid'), data.get('ciphertext'), data.get('then')
+            if not isinstance(kid, str) or not isinstance(ciphertext, str) or len(ciphertext) > 4096 or then not in (None, 'Tab', 'Return'):
+                return self.reply(400, {'error': 'kid and ciphertext are required', 'code': 'bad_request'})
+            opened = open_fill(kid, ciphertext)
+            if not opened:
+                return self.reply(410, {'error': 'expired', 'code': 'expired'})
+            value, origin = opened
+            page = front_page()
+            if not page or origin_of(page.get('url')) != origin:
+                return self.reply(409, {'error': 'the browser is no longer on the site this was meant for', 'code': 'origin_mismatch'})
+            if cdp_eval(EDITABLE) is not True:
+                return self.reply(409, {'error': 'no input field has focus', 'code': 'field_not_found'})
+            type_text(value)
+            del value
+            if then:
+                x(['xdotool', 'key', '--clearmodifiers', then])
+            return self.reply(200, {'ok': True})
+        if r == 'agent':
+            try:
+                status, out = agent_do(data if isinstance(data, dict) else {})
+            except (ConnectionError, TimeoutError, OSError, RuntimeError) as e:
+                status, out = 503, {'error': f'the browser did not answer: {e}', 'code': 'unavailable'}
+            return self.reply(status, out)
+        if r == 'pause':
+            # sandbankPauseAgent (spec 2.5): the assistant keeps its hands off until the person says otherwise.
+            agent_pause['until'] = time.time() + 12 * 3600 if data.get('paused') is True else 0.0
+            return self.reply(200, {'paused': agent_pause['until'] > time.time()})
+        if r in ('end', 'done', 'active'):
+            return self.reply(200, {'ok': True})
+        return self.reply(404, {'error': 'not found'})
+
+
+PAGE = r'''<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="referrer" content="no-referrer"><meta name="robots" content="noindex"><title>Cloud browser</title>
+<style>
+html,body{margin:0;height:100%;background:#000;color:#eee;font:15px/1.4 system-ui,-apple-system,sans-serif;overflow:hidden;overscroll-behavior:none}
+body{display:flex;flex-direction:column}
+#screen{flex:1;min-height:0;position:relative;background:#000;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+#notice{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#000b;color:#fff;font-size:16px;z-index:2;text-align:center;padding:24px}
+#notice[hidden]{display:none}
+</style></head>
+<body><div id="screen"></div><div id="notice" hidden></div>
+<script type="module">
+// noVNC loads only when the remote screen is needed (touch-native mode does without it).
+let RFB = null;
+const loadRFB = () => RFB ? Promise.resolve(RFB) : import("./vnc/core/rfb.js").then((m) => (RFB = m.default));
+const embed = new URLSearchParams(location.search).get("embed") === "app";
+const handlers = window.webkit && window.webkit.messageHandlers;
+const native = (handlers && (handlers.sandbankTakeover || handlers.tuwaTakeover)) || null;   // Android's client shims the same object
+const tellApp = (m) => { if (native) try { native.postMessage(m); } catch {} };
+const screen = document.getElementById("screen"), notice = document.getElementById("notice");
+const socket = new URL("vnc/websockify", location.href);
+socket.protocol = location.protocol === "https:" ? "wss:" : "ws:"; socket.search = ""; socket.hash = "";
+const app = (embed && native && window.sandbankApp) || {};
+let rfb = null, ended = false, liveOn = false;
+async function connect() {
+  if (ended || liveOn) return;
+  try { await loadRFB(); } catch { notice.textContent = "The remote screen is not available."; notice.hidden = false; return; }
+  if (ended || liveOn || rfb) return;
+  const me = rfb = new RFB(screen, socket.href);
+  me.scaleViewport = true; me.resizeSession = false; me.background = "#000"; me.focusOnClick = !embed;
+  me.addEventListener("connect", () => { notice.hidden = true; tellApp({ type: "connected" }); refresh(); });
+  me.addEventListener("disconnect", () => { if (!ended && rfb === me) setTimeout(connect, 1500); });
+}
+function stopVnc() {
+  const r = rfb; rfb = null;
+  try { r && r.disconnect(); } catch {}
+  for (const c of [...screen.children]) if (c.id !== "live") c.remove();
+}
+
+let chain = Promise.resolve(), pending = "", timer = 0;
+const post = (body) => (chain = chain.then(() => fetch("./type", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {})));
+const flush = () => { clearTimeout(timer); if (!pending) return chain; const text = pending; pending = ""; return post({ text }); };
+window.sandbankType = window.tuwaType = (text) => { if (liveOn) { if (text) liveSend({ t: "text", text: String(text) }); return; } pending += String(text || ""); clearTimeout(timer); timer = setTimeout(flush, 120); };
+window.sandbankKey = window.tuwaKey = (k) => { if (liveOn) { liveSend({ t: "key", key: k }); return; } flush(); post({ key: k }); if (k === "Return" || k === "Tab") setTimeout(checkFocus, 500); };
+window.addEventListener("paste", (event) => {
+  const text = event.clipboardData && event.clipboardData.getData("text/plain");
+  if (!text || ended) return; event.preventDefault(); window.sandbankType(text);
+}, true);
+
+let asking = 0;
+async function checkFocus() {
+  if (!native || ended) return;
+  const ask = ++asking;
+  try { const a = await (await fetch("./focus", { cache: "no-store" })).json(); if (ask === asking) tellApp({ type: "keyboard", show: !!(a && a.editable) }); } catch {}
+}
+screen.addEventListener("pointerup", () => { if (!liveOn) setTimeout(checkFocus, 350); }, true);
+
+let host = null, mode = null, switching = false;
+const appMenu = embed && !!native && !!(window.sandbankApp && window.sandbankApp.modeMenu);
+const tell = () => {
+  if (ended) return;
+  if (liveOn && livePage) { if (app.native) tellApp({ type: "page", ...livePage, mode: "mobile", switching, screen: "browser" }); return; }
+  if (appMenu) tellApp(app.native && liveOffer ? { type: "page", native: false, host, mode, switching, screen: "browser" } : { type: "page", host, mode, switching, screen: "browser" });
+};
+async function refresh() {
+  if (liveOn) return;
+  try { const s = await (await fetch("./status", { cache: "no-store" })).json(); host = s.host; mode = s.mode; switching = !!s.switching; tell(); } catch {}
+}
+setInterval(refresh, 3000);
+window.sandbankRefresh = refresh;
+window.sandbankSetMode = window.tuwaSetMode = async (target) => {
+  if (switching || ended || (target !== "mobile" && target !== "desktop")) return false;
+  // Touch-native mode (spec 2.4): desktop leaves it for the remote screen, mobile comes back. Nothing restarts.
+  if (liveOffer && app.native) {
+    if (target === "desktop" && liveOn) { stopLive(); connect(); await refresh(); return true; }
+    if (target === "mobile" && !liveOn) { stopVnc(); startLive(); return true; }
+    if (target === "mobile" && liveOn) return true;
+  }
+  switching = true; tell();
+  try { await fetch("./mode", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode: target }) }); } catch {}
+  for (let i = 0; i < 40; i++) {
+    await new Promise((r) => setTimeout(r, 1000));
+    try { const s = await (await fetch("./mode", { cache: "no-store" })).json(); mode = s.mode; if (!s.switching && mode === target) break; } catch {}
+  }
+  switching = false; refresh(); return mode === target;
+};
+window.sandbankHandBack = window.tuwaHandBack = async () => { if (ended) return true; ended = true; stopLive(); await flush(); try { await fetch("./end", { method: "POST" }); } catch {} try { rfb && rfb.disconnect(); } catch {} return true; };
+
+window.sandbankCopy = async () => {
+  if (ended) return null;
+  if (liveOn) { const text = await liveAsk({ t: "ask", what: "selection" }); return typeof text === "string" && text ? text : null; }
+  await flush(); await post({ key: "ctrl+c" });
+  await new Promise((r) => setTimeout(r, 300));
+  try { const a = await (await fetch("./clipboard", { cache: "no-store" })).json(); return a && typeof a.text === "string" && a.text ? a.text : null; } catch { return null; }
+};
+
+// Touch rules (spec 2.1) when the app sets window.sandbankApp.touch.
+if (app.touch) {
+  const meta = document.querySelector('meta[name="viewport"]');
+  if (meta) meta.content = "width=device-width,initial-scale=1,viewport-fit=cover";
+  screen.style.touchAction = "pinch-zoom";
+  const at = (t) => { const r = screen.getBoundingClientRect(); return { x: t.clientX - r.left, y: t.clientY - r.top }; };
+  const mouse = (p, mask) => {
+    if (!rfb || ended) return;
+    if (rfb._sendMouse) rfb._sendMouse(p.x, p.y, mask);
+    else if (RFB.messages && rfb._sock && rfb._display) RFB.messages.pointerEvent(rfb._sock, rfb._display.absX(p.x), rfb._display.absY(p.y), mask);
+  };
+  const click = (p) => { mouse(p, 1); mouse(p, 0); };
+  let start = null, last = null, pressed = false, dragging = false, scrolled = false, pressTimer = 0, tapTimer = 0, lastTap = null, carry = 0;
+  const opts = { capture: true, passive: false };
+  screen.addEventListener("touchstart", (e) => {
+    if (liveOn) return;
+    e.stopPropagation();
+    if (e.touches.length > 1) { clearTimeout(pressTimer); start = null; return; }
+    e.preventDefault();
+    const t = e.touches[0];
+    start = { ...at(t), page: { x: t.pageX, y: t.pageY } }; last = start; pressed = dragging = scrolled = false; carry = 0;
+    if (lastTap && Math.hypot(lastTap.x - start.x, lastTap.y - start.y) < 30) { clearTimeout(tapTimer); lastTap = null; start = null; return; }
+    pressTimer = setTimeout(() => { if (!start || scrolled) return; pressed = true; click(start); click(start); tellApp({ type: "press", x: start.page.x, y: start.page.y }); }, 500);
+  }, opts);
+  screen.addEventListener("touchmove", (e) => {
+    if (liveOn) return;
+    e.stopPropagation();
+    if (!start || e.touches.length > 1) return;
+    e.preventDefault();
+    const t = e.touches[0], p = at(t);
+    if (!pressed && !scrolled && Math.hypot(p.x - start.x, p.y - start.y) < 10) return;
+    clearTimeout(pressTimer);
+    if (pressed) { if (!dragging) { dragging = true; mouse(start, 1); } mouse(p, 1); }
+    else {
+      scrolled = true; carry += p.y - last.y;
+      while (Math.abs(carry) >= 40) { const m = carry < 0 ? 16 : 8; mouse(start, m); mouse(start, 0); carry += carry < 0 ? 40 : -40; }
+    }
+    last = { ...p, page: { x: t.pageX, y: t.pageY } };
+  }, opts);
+  screen.addEventListener("touchend", (e) => {
+    if (liveOn) return;
+    e.stopPropagation(); clearTimeout(pressTimer);
+    if (!start) return;
+    e.preventDefault();
+    if (dragging) { mouse(last, 0); tellApp({ type: "press", x: last.page.x, y: last.page.y }); }
+    else if (!pressed && !scrolled) { const p = start; lastTap = p; tapTimer = setTimeout(() => { lastTap = null; click(p); setTimeout(checkFocus, 350); }, 300); }
+    start = null;
+  }, opts);
+  screen.addEventListener("touchcancel", (e) => { if (liveOn) return; e.stopPropagation(); clearTimeout(pressTimer); if (dragging && last) mouse(last, 0); start = null; }, opts);
+}
+
+// Touch-native mode (spec 2.4): the browser is a phone at this page's size. The bridge sends frames of the page itself,
+// fingers go back as real touches, and the app draws the address bar from `page` messages. VNC stays the fallback.
+let liveOffer = false, ws = null, liveFails = 0, livePage = null, liveShown = false, askNo = 0, resizeTimer = 0;
+const asks = new Map();
+const img = document.createElement("img");
+img.id = "live"; img.alt = ""; img.draggable = false;
+img.style.cssText = "position:absolute;left:0;top:0;pointer-events:none;-webkit-user-drag:none";
+const liveURL = new URL("live", location.href);
+liveURL.protocol = location.protocol === "https:" ? "wss:" : "ws:"; liveURL.search = ""; liveURL.hash = "";
+const liveSend = (m) => { if (ws && ws.readyState === 1) try { ws.send(JSON.stringify(m)); } catch {} };
+const liveAsk = (m) => new Promise((resolve) => {
+  if (!ws || ws.readyState !== 1) return resolve(null);
+  const id = ++askNo; m.ask = id;
+  asks.set(id, resolve); setTimeout(() => { if (asks.delete(id)) resolve(null); }, 8000); liveSend(m);
+});
+const hello = () => liveSend({ t: "hello", w: Math.round(screen.clientWidth), h: Math.round(screen.clientHeight), dpr: Math.min(window.devicePixelRatio || 2, 3) });
+new ResizeObserver(() => { if (!liveOn) return; clearTimeout(resizeTimer); resizeTimer = setTimeout(hello, 250); }).observe(screen);
+function startLive() {
+  if (ended) return;
+  liveOn = true;
+  if (!img.isConnected) screen.appendChild(img);
+  const meta = document.querySelector('meta[name="viewport"]');
+  if (meta) meta.content = "width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover";
+  screen.style.touchAction = "none";
+  const me = ws = new WebSocket(liveURL.href);
+  me.onopen = () => { liveFails = 0; hello(); };
+  me.onmessage = (event) => {
+    let m; try { m = JSON.parse(event.data); } catch { return; }
+    if (m.t === "frame") {
+      // 1:1 in CSS pixels at the size the frame was taken: while the page changes size (the keyboard opens, the
+      // phone turns) the old frame is cut or leaves a margin until the next one, never stretched.
+      if (m.w && m.h) { img.style.width = m.w + "px"; img.style.height = m.h + "px"; }
+      img.src = "data:image/jpeg;base64," + m.data;
+      const ack = () => liveSend({ t: "ack" });
+      img.decode ? img.decode().then(ack, ack) : ack();
+      if (!liveShown) { liveShown = true; notice.hidden = true; tellApp({ type: "connected" }); }
+    } else if (m.t === "page") {
+      delete m.t; livePage = m; host = m.host; tell();
+    } else if (m.t === "focus") {
+      tellApp(m.editable ? { type: "keyboard", show: true, input: m.input || "text", ...(m.autocomplete ? { autocomplete: m.autocomplete } : {}), ...(m.enter ? { enter: m.enter } : {}) } : { type: "keyboard", show: false });
+    } else if (m.t === "answer") {
+      const r = asks.get(m.id); if (r) { asks.delete(m.id); r(m.value); }
+    } else if (m.t === "agent") {
+      showAgent(m);
+    }
+  };
+  me.onclose = () => {
+    if (ws !== me || ended || !liveOn) return;
+    liveFails++;
+    if (liveFails >= 3) { stopLive(); tell(); connect(); }   // fall back to the remote screen (spec 2.4)
+    else setTimeout(() => { if (liveOn && ws === me) startLive(); }, 1000 * liveFails);
+  };
+}
+// The assistant's own cursor on a shared screen (spec 2.5): where it points, a ring where it clicks, an outline where
+// it types. It fades 3 s after its last action, and the app hears whether the assistant is acting.
+const agentCursor = document.createElement("div"), agentRing = document.createElement("div");
+agentCursor.innerHTML = '<svg width="22" height="22" viewBox="0 0 22 22"><path d="M3 2l15 8-6.5 1.6L9 18z" fill="#7c5cff" stroke="#fff" stroke-width="1.6" stroke-linejoin="round"/></svg>';
+agentCursor.style.cssText = "position:absolute;left:0;top:0;width:22px;height:22px;margin:-3px 0 0 -3px;pointer-events:none;z-index:3;opacity:0;transition:transform .18s ease-out,opacity .4s;filter:drop-shadow(0 1px 2px #0008)";
+agentRing.style.cssText = "position:absolute;left:0;top:0;width:36px;height:36px;margin:-18px 0 0 -18px;border:3px solid #7c5cff;border-radius:50%;pointer-events:none;z-index:3;opacity:0;transform:scale(.4)";
+let agentTimer = 0, agentActive = false;
+function showAgent(m) {
+  if (!liveOn || !livePage) return;
+  const front = (livePage.tabs || []).find((t) => t.active);
+  if (m.tab && front && m.tab !== front.id) return;
+  if (!agentCursor.isConnected) screen.append(agentCursor, agentRing);
+  const x = Math.max(0, Math.min(screen.clientWidth, +m.x || 0)), y = Math.max(0, Math.min(screen.clientHeight, +m.y || 0));
+  agentCursor.style.opacity = "1"; agentCursor.style.transform = `translate(${x}px,${y}px)`;
+  if (m.action === "click" || m.action === "type") {
+    agentRing.style.left = x + "px"; agentRing.style.top = y + "px";
+    agentRing.style.borderRadius = m.action === "type" ? "8px" : "50%";
+    agentRing.animate([{ opacity: 1, transform: "scale(.4)" }, { opacity: 0, transform: "scale(1.4)" }], { duration: 600, easing: "ease-out" });
+  }
+  if (!agentActive) { agentActive = true; tellApp({ type: "agent", active: true }); }
+  clearTimeout(agentTimer);
+  agentTimer = setTimeout(() => { agentCursor.style.opacity = "0"; agentActive = false; tellApp({ type: "agent", active: false }); }, 3000);
+}
+function stopLive() {
+  if (!liveOn) return;
+  liveOn = false; livePage = null;
+  agentCursor.remove(); agentRing.remove(); clearTimeout(agentTimer);
+  if (agentActive) { agentActive = false; tellApp({ type: "agent", active: false }); }
+  const w = ws; ws = null; try { w && w.close(); } catch {}
+  img.remove(); img.removeAttribute("src");
+  screen.style.touchAction = app.touch ? "pinch-zoom" : "none";
+  const meta = document.querySelector('meta[name="viewport"]');
+  if (meta && app.touch) meta.content = "width=device-width,initial-scale=1,viewport-fit=cover";
+  for (const r of asks.values()) r(null); asks.clear();
+}
+
+// Touches go to the page as they are; moves are sent once per animation frame.
+let movePending = null, moveScheduled = false, pressTimer2 = 0, pressAt = null;
+const points = (e) => { const r = screen.getBoundingClientRect(); return [...e.touches].slice(0, 5).map((t) => ({ x: t.clientX - r.left, y: t.clientY - r.top, id: t.identifier })); };
+const flushMove = () => { moveScheduled = false; if (movePending) { liveSend({ t: "touch", type: "touchMove", points: movePending }); movePending = null; } };
+const liveOpts = { capture: true, passive: false };
+screen.addEventListener("touchstart", (e) => {
+  if (!liveOn) return;
+  e.preventDefault(); e.stopImmediatePropagation(); flushMove();
+  liveSend({ t: "touch", type: "touchStart", points: points(e) });
+  clearTimeout(pressTimer2);
+  if (e.touches.length === 1 && app.editMenu) {
+    const t = e.touches[0]; pressAt = { x: t.clientX, y: t.clientY, page: { x: t.pageX, y: t.pageY } };
+    pressTimer2 = setTimeout(() => { if (pressAt) tellApp({ type: "press", x: pressAt.page.x, y: pressAt.page.y }); }, 550);
+  } else pressAt = null;
+}, liveOpts);
+screen.addEventListener("touchmove", (e) => {
+  if (!liveOn) return;
+  e.preventDefault(); e.stopImmediatePropagation();
+  if (pressAt) { const t = e.touches[0]; if (!t || Math.hypot(t.clientX - pressAt.x, t.clientY - pressAt.y) > 10) { clearTimeout(pressTimer2); pressAt = null; } }
+  movePending = points(e);
+  if (!moveScheduled) { moveScheduled = true; requestAnimationFrame(flushMove); }
+}, liveOpts);
+const liveEnd = (e) => {
+  if (!liveOn) return;
+  e.preventDefault(); e.stopImmediatePropagation(); flushMove();
+  if (e.touches.length) liveSend({ t: "touch", type: "touchMove", points: points(e) });   // one finger of several lifted
+  else { clearTimeout(pressTimer2); pressAt = null; liveSend({ t: "touch", type: e.type === "touchcancel" ? "touchCancel" : "touchEnd", points: [] }); }
+};
+screen.addEventListener("touchend", liveEnd, liveOpts);
+screen.addEventListener("touchcancel", liveEnd, liveOpts);
+// A mouse (a desktop app, or a test) drives it as one finger.
+let mouseDown = false;
+screen.addEventListener("mousedown", (e) => { if (!liveOn || e.button) return; mouseDown = true; e.preventDefault(); const r = screen.getBoundingClientRect(); liveSend({ t: "touch", type: "touchStart", points: [{ x: e.clientX - r.left, y: e.clientY - r.top, id: 0 }] }); }, true);
+window.addEventListener("mousemove", (e) => { if (!liveOn || !mouseDown) return; const r = screen.getBoundingClientRect(); movePending = [{ x: e.clientX - r.left, y: e.clientY - r.top, id: 0 }]; if (!moveScheduled) { moveScheduled = true; requestAnimationFrame(flushMove); } }, true);
+window.addEventListener("mouseup", () => { if (!liveOn || !mouseDown) return; mouseDown = false; flushMove(); liveSend({ t: "touch", type: "touchEnd", points: [] }); }, true);
+
+const nav = (op, extra) => liveOn ? liveAsk({ t: "nav", op, ...(extra || {}) }).then((v) => v === true) : Promise.resolve(false);
+window.sandbankNavigate = (text) => nav("go", { text: String(text || "") });
+window.sandbankBack = () => nav("back");
+window.sandbankForward = () => nav("forward");
+window.sandbankReload = () => nav("reload");
+window.sandbankTab = (id) => nav("tab", { id: String(id) });
+window.sandbankNewTab = () => nav("new");
+window.sandbankCloseTab = (id) => nav("close", { id: String(id) });
+
+async function start() {
+  if (app.native) {
+    try { liveOffer = !!(await (await fetch("./status", { cache: "no-store" })).json()).native; } catch {}
+  }
+  if (liveOffer) startLive(); else connect();
+}
+start();
+</script></body></html>
+'''
+
+
+# ---------- the assistant's hands (POST /takeover/agent) ----------
+# The resident assistant (Kumomado service, through the relay) reads and drives this browser: a text snapshot with
+# numbered refs, then click/type/key/scroll/navigate on them. Real input events (Input.*), so the phone's shared
+# screen shows the assistant's cursor. The person goes first: while they touched the screen in the last AGENT_QUIET
+# seconds, or paused the assistant, input is refused with person_active (reading is never held back).
+AGENT_QUIET = 5.0
+agent_pause = {'until': 0.0}
+AGENT_SNAPSHOT = r"""(() => {
+  const out = []; let n = 0; const max = 400;
+  const vis = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
+  const name = (el) => (el.getAttribute('aria-label') || el.labels?.[0]?.innerText || el.getAttribute('placeholder') ||
+    el.getAttribute('title') || el.innerText || (el.type === 'password' ? '' : el.value) || el.getAttribute('alt') || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+  document.querySelectorAll('[data-sbref]').forEach((el) => el.removeAttribute('data-sbref'));
+  const walk = (node, depth) => {
+    if (n >= max || depth > 40) return;
+    for (const el of node.children) {
+      if (!vis(el) && !el.querySelector('*')) continue;
+      const tag = el.tagName.toLowerCase(), role = el.getAttribute('role');
+      const act = ['a', 'button', 'input', 'select', 'textarea', 'summary'].includes(tag) || ['button', 'link', 'checkbox', 'tab', 'menuitem', 'option', 'switch', 'textbox', 'combobox'].includes(role) || el.isContentEditable && !el.parentElement?.isContentEditable;
+      if (act && vis(el)) {
+        const ref = ++n; el.setAttribute('data-sbref', ref);
+        let kind = role || (tag === 'a' ? 'link' : tag === 'input' ? (el.type || 'text') + ' field' : tag);
+        let line = `[${ref}] ${kind} "${name(el)}"`;
+        if ((tag === 'input' || tag === 'textarea') && el.type !== 'password' && el.value) line += ` value="${el.value.slice(0, 80)}"`;
+        if (el.type === 'password') line += el.value ? ' (filled)' : ' (empty)';
+        if (el.checked) line += ' checked';
+        if (tag === 'a' && el.href) line += ` -> ${el.href.slice(0, 120)}`;
+        out.push('  '.repeat(Math.min(depth, 6)) + line);
+        if (tag !== 'a' && tag !== 'button') walk(el, depth + 1);
+      } else if (/^h[1-6]$/.test(tag) && vis(el)) {
+        out.push('  '.repeat(Math.min(depth, 6)) + `# ${el.innerText.replace(/\s+/g, ' ').trim().slice(0, 120)}`);
+      } else if ((tag === 'p' || tag === 'li' || tag === 'label' || tag === 'td') && vis(el) && !el.querySelector('a,button,input,select,textarea')) {
+        const t = el.innerText.replace(/\s+/g, ' ').trim(); if (t) out.push('  '.repeat(Math.min(depth, 6)) + t.slice(0, 200));
+      } else walk(el, depth + 1);
+    }
+  };
+  if (document.body) walk(document.body, 0);
+  return { url: location.href, title: document.title, text: out.join('\n').slice(0, 12000), refs: n };
+})()"""
+AGENT_RECT = r"""((ref) => { const el = document.querySelector(`[data-sbref="${ref}"]`); if (!el) return null;
+  el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); const r = el.getBoundingClientRect();
+  return { x: r.left + r.width / 2, y: r.top + Math.min(r.height / 2, 20) }; })"""
+
+
+def person_active():
+    live = live_current.get('session')
+    t = time.time()
+    if agent_pause['until'] > t:
+        return 'paused'
+    if live and live.alive and t - live.person_at < AGENT_QUIET:
+        return 'active'
+    return None
+
+
+def agent_do(msg):
+    action = msg.get('action')
+    cdp = CDPConnection(lambda *a: None)
+    try:
+        pages = [t for t in cdp.call('Target.getTargets').get('targetInfos', [])
+                 if t.get('type') == 'page' and not t.get('url', '').startswith(('devtools://', 'chrome-extension://'))]
+        if action == 'tabs':
+            front = front_page()
+            return 200, {'tabs': [{'id': p['targetId'], 'title': p.get('title', '')[:200], 'url': p.get('url', '')[:2048],
+                                   'front': bool(front and front.get('id') == p['targetId'])} for p in pages[:20]]}
+        if action in ('click', 'type', 'key', 'scroll', 'navigate', 'back', 'new_tab'):
+            busy = person_active()
+            if busy:
+                return 409, {'error': 'the person is using this browser' if busy == 'active' else 'the person paused the assistant',
+                             'code': 'person_active', **({'retry_after': int(AGENT_QUIET)} if busy == 'active' else {})}
+        if action == 'new_tab':
+            url = search_or_url(msg.get('url') or '') or 'about:blank'
+            tid = cdp.call('Target.createTarget', {'url': url, 'background': True})['targetId']
+            time.sleep(2)
+            pages = [{'targetId': tid}]
+            msg = {**msg, 'tab': tid, 'action': 'snapshot'}
+            action = 'snapshot'
+        tid = msg.get('tab') if isinstance(msg.get('tab'), str) else None
+        front = front_page()
+        target = next((p['targetId'] for p in pages if p['targetId'] == tid), None) if tid else (front['id'] if front else (pages[0]['targetId'] if pages else None))
+        if not target:
+            return 404, {'error': 'no such tab', 'code': 'not_found'}
+        s = cdp.call('Target.attachToTarget', {'targetId': target, 'flatten': True})['sessionId']
+        ev = lambda expr: cdp.call('Runtime.evaluate', {'expression': expr, 'returnByValue': True, 'awaitPromise': True}, s, timeout=15).get('result', {}).get('value')
+
+        def point(ref):
+            if not isinstance(ref, int) or ref < 1:
+                raise ValueError('ref must be a number from the snapshot')
+            p = ev(f'({AGENT_RECT})({ref})')
+            if not p:
+                raise LookupError(f'ref {ref} is gone; take a new snapshot')
+            return p
+
+        def click(p):
+            for kind in ('mouseMoved', 'mousePressed', 'mouseReleased'):
+                cdp.call('Input.dispatchMouseEvent', {'type': kind, 'x': p['x'], 'y': p['y'], 'button': 'left' if kind != 'mouseMoved' else 'none',
+                                                      'clickCount': 1 if kind != 'mouseMoved' else 0}, s)
+                time.sleep(0.03)
+        if action != 'snapshot':
+            # Input reaches only a tab in front (Chrome holds it otherwise); the phone brings its own back on a touch.
+            cdp.call('Page.bringToFront', None, s)
+        try:
+            if action == 'click':
+                click(point(msg.get('ref')))
+            elif action == 'type':
+                text = msg.get('text')
+                if not isinstance(text, str) or len(text) > 10000:
+                    raise ValueError('text is required')
+                if msg.get('ref') is not None:
+                    click(point(msg.get('ref')))
+                    if msg.get('clear'):
+                        cdp.call('Input.dispatchKeyEvent', {'type': 'rawKeyDown', 'key': 'a', 'code': 'KeyA', 'windowsVirtualKeyCode': 65, 'modifiers': 2, 'commands': ['selectAll']}, s)
+                        cdp.call('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': 'a', 'code': 'KeyA', 'windowsVirtualKeyCode': 65, 'modifiers': 2}, s)
+                cdp.call('Input.insertText', {'text': text}, s)
+                if msg.get('submit'):
+                    cdp.call('Input.dispatchKeyEvent', {'type': 'keyDown', 'key': 'Enter', 'code': 'Enter', 'windowsVirtualKeyCode': 13, 'text': '\r'}, s)
+                    cdp.call('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': 'Enter', 'code': 'Enter', 'windowsVirtualKeyCode': 13}, s)
+            elif action == 'key':
+                name = msg.get('key')
+                if name not in CDP_KEYS:
+                    raise ValueError('key must be one of ' + ', '.join(sorted(CDP_KEYS)))
+                key, code, vk, text = CDP_KEYS[name]
+                down = {'type': 'keyDown' if text else 'rawKeyDown', 'key': key, 'code': code, 'windowsVirtualKeyCode': vk, **({'text': text} if text else {})}
+                cdp.call('Input.dispatchKeyEvent', down, s)
+                cdp.call('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': key, 'code': code, 'windowsVirtualKeyCode': vk}, s)
+            elif action == 'scroll':
+                dy = max(-5000, min(5000, int(msg.get('dy') or 600)))
+                m = ev('({w: innerWidth, h: innerHeight})') or {'w': 400, 'h': 600}
+                cdp.call('Input.dispatchMouseEvent', {'type': 'mouseWheel', 'x': m['w'] / 2, 'y': m['h'] / 2, 'deltaX': 0, 'deltaY': dy}, s)
+            elif action == 'navigate':
+                url = search_or_url(msg.get('url') or '')
+                if not url:
+                    raise ValueError('url must be http(s) or words to search')
+                cdp.call('Page.navigate', {'url': url}, s, timeout=20)
+            elif action == 'back':
+                hist = cdp.call('Page.getNavigationHistory', None, s)
+                i = hist.get('currentIndex', 0) - 1
+                if i >= 0:
+                    cdp.call('Page.navigateToHistoryEntry', {'entryId': hist['entries'][i]['id']}, s)
+            elif action != 'snapshot':
+                return 400, {'error': 'unknown action', 'code': 'bad_request'}
+        except (ValueError, LookupError) as e:
+            return 400, {'error': str(e), 'code': 'bad_request'}
+        if action != 'snapshot':
+            time.sleep(float(msg.get('settle_ms') or 800) / 1000 if isinstance(msg.get('settle_ms'), (int, float)) and 0 <= msg['settle_ms'] <= 5000 else 0.8)
+        for _ in range(3):
+            try:
+                snap = ev(AGENT_SNAPSHOT)
+                if snap:
+                    return 200, {'tab': target, **snap}
+            except (RuntimeError, TimeoutError):
+                pass
+            time.sleep(0.7)   # the page was navigating
+        return 200, {'tab': target, 'url': None, 'title': None, 'text': '(the page is still loading)', 'refs': 0}
+    finally:
+        cdp.close()
+
+
+# ---------- Kumomado relay ----------
+# With KUMOMADO_RELAY set (the service's https origin) and KUMOMADO_NAME (this machine's name), the bridge dials out
+# and holds one WebSocket to the relay, so the app reaches this browser with the person's Chekusu sign-in instead of
+# over the tailnet. The relay passes HTTP requests and WebSockets under /takeover/ in JSON frames (kumomado
+# worker/src/relay.ts). The fleet key lives in STATE/kumomado-key (cloud-browser keeps it with the profile in R2);
+# without one the bridge enrolls and waits for the person to approve its code in the app.
+import ssl
+from urllib.request import Request as _Request
+RELAY = os.environ.get('KUMOMADO_RELAY', '').rstrip('/')
+RELAY_NAME = os.environ.get('KUMOMADO_NAME', '')
+# Cloudflare's browser integrity check answers 403 to Python's default user agent (and to none at all).
+RELAY_UA = 'cloud-browser-bridge/1 (+https://kumomado.com)'
+RELAY_KEY_FILE = os.path.join(STATE, 'kumomado-key')
+RELAY_ENROLL_FILE = os.path.join(STATE, 'kumomado-enroll')   # the code the person approves, for `cloud-browser link`
+RELAY_KEY_R2 = os.environ.get('KUMOMADO_KEY_R2', '')   # <account>/r2/buckets/<bucket>/objects/<profile>/kumomado-key
+LOCAL = ('127.0.0.2', 6083)
+VNC_LOCAL = ('127.0.0.2', 6081)
+
+
+def _ssl_context():
+    ctx = ssl.create_default_context()
+    for ca in (os.environ.get('SSL_CERT_FILE'), '/root/.ccr/ca-bundle.crt'):
+        if ca and os.path.exists(ca):
+            try: ctx.load_verify_locations(ca)
+            except Exception: pass
+    return ctx
+
+
+def _no_proxy(host):
+    for item in (os.environ.get('no_proxy') or os.environ.get('NO_PROXY') or '').split(','):
+        item = item.strip().lstrip('*').lstrip('.')
+        if item and (host == item or host.endswith('.' + item)):
+            return True
+    return False
+
+
+def relay_post(path, body):
+    req = _Request(RELAY + path, data=json.dumps(body).encode(), headers={'content-type': 'application/json', 'user-agent': RELAY_UA}, method='POST')
+    try:
+        with urlopen(req, timeout=20, context=_ssl_context()) as r:
+            return r.status, json.loads(r.read() or b'{}')
+    except Exception as e:
+        code = getattr(e, 'code', None)
+        if code:
+            try: return code, json.loads(e.read() or b'{}')
+            except Exception: return code, {}
+        raise
+
+
+def relay_key_r2(data=None):
+    """The fleet key kept next to the browser profile in R2 (read, or written when data is given), so the person approves
+    once and later containers connect by themselves. Cloudflare API; in Claude environments the proxy adds the token."""
+    if not RELAY_KEY_R2 or not RELAY_KEY_R2[0].isalnum():
+        return None
+    req = _Request('https://api.cloudflare.com/client/v4/accounts/' + RELAY_KEY_R2, data=data, method='PUT' if data else 'GET',
+                   headers={'Authorization': 'Bearer ' + os.environ.get('CLOUDFLARE_API_TOKEN', 'proxy-injected'),
+                            **({'Content-Type': 'application/octet-stream'} if data else {})})
+    try:
+        with urlopen(req, timeout=20, context=_ssl_context()) as r:
+            return r.read().decode().strip() if not data else 'ok'
+    except Exception:
+        return None
+
+
+def relay_save_key(key):
+    fd = os.open(RELAY_KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        f.write(key)
+
+
+def relay_enroll():
+    """Ask for a fleet key and wait for the person to approve the code in the app. The key, or None when it expired."""
+    status, r = relay_post('/relay/enroll', {'label': RELAY_NAME})
+    if status != 200:
+        raise ConnectionError(f'enroll {status}')
+    with open(RELAY_ENROLL_FILE, 'w') as f:
+        f.write(r['user_code'])
+    sys.stderr.write(f"bridge: relay: approve {r['user_code']} in Kumomado ({r['approve']})\n")
+    deadline = time.time() + float(r.get('expires_in', 600))
+    while time.time() < deadline:
+        time.sleep(max(2, int(r.get('interval', 5))))
+        status, p = relay_post('/relay/enroll/poll', {'code': r['code']})
+        if status == 200 and p.get('key'):
+            relay_save_key(p['key'])
+            relay_key_r2(p['key'].encode())
+            try: os.remove(RELAY_ENROLL_FILE)
+            except OSError: pass
+            sys.stderr.write('bridge: relay: approved\n')
+            return p['key']
+        if status == 410:
+            break
+    try: os.remove(RELAY_ENROLL_FILE)
+    except OSError: pass
+    return None
+
+
+def ws_connect(url, headers=None, timeout=20):
+    """A client websocket to url (ws/wss), through the HTTPS proxy when there is one. Returns (socket, leftover bytes)."""
+    u = urlparse(url)
+    tls = u.scheme in ('https', 'wss')
+    port = u.port or (443 if tls else 80)
+    proxy = (os.environ.get('https_proxy') or os.environ.get('HTTPS_PROXY')) if tls and not _no_proxy(u.hostname) else None
+    if proxy:
+        p = urlparse(proxy)
+        sock = socket.create_connection((p.hostname, p.port or 80), timeout)
+        auth = ''
+        if p.username:
+            from urllib.parse import unquote
+            auth = 'Proxy-Authorization: Basic ' + base64.b64encode(f'{unquote(p.username)}:{unquote(p.password or "")}'.encode()).decode() + '\r\n'
+        sock.sendall(f'CONNECT {u.hostname}:{port} HTTP/1.1\r\nHost: {u.hostname}:{port}\r\n{auth}\r\n'.encode())
+        head = b''
+        while b'\r\n\r\n' not in head:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise ConnectionError('proxy closed')
+            head += chunk
+        if b' 200' not in head.split(b'\r\n', 1)[0]:
+            raise ConnectionError('proxy refused: ' + head.split(b'\r\n', 1)[0].decode('latin-1'))
+    else:
+        sock = socket.create_connection((u.hostname, port), timeout)
+    if tls:
+        sock = _ssl_context().wrap_socket(sock, server_hostname=u.hostname)
+    key = base64.b64encode(os.urandom(16)).decode()
+    path = (u.path or '/') + (('?' + u.query) if u.query else '')
+    extra = ''.join(f'{k}: {v}\r\n' for k, v in (headers or {}).items())
+    sock.sendall(f'GET {path} HTTP/1.1\r\nHost: {u.netloc}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+                 f'User-Agent: {RELAY_UA}\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n{extra}\r\n'.encode())
+    head = b''
+    while b'\r\n\r\n' not in head:
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise ConnectionError('handshake closed')
+        head += chunk
+    status = head.split(b'\r\n', 1)[0]
+    if b' 101' not in status:
+        sock.close()
+        raise ConnectionError('handshake: ' + status.decode('latin-1'))
+    sock.settimeout(None)
+    return sock, head.split(b'\r\n\r\n', 1)[1]
+
+
+class RelayClient:
+    """The bridge's side of the relay: one WebSocket out, channels in."""
+
+    def __init__(self, key):
+        self.key = key
+        self.sock = None
+        self.wlock = threading.Lock()
+        self.channels = {}   # c -> local websocket
+
+    def send(self, obj):
+        data = ws_frame(json.dumps(obj, separators=(',', ':')).encode(), mask=True)
+        with self.wlock:
+            self.sock.sendall(data)
+
+    def run(self):
+        from urllib.parse import quote
+        url = RELAY.replace('https://', 'wss://').replace('http://', 'ws://') + '/relay/connect?name=' + quote(RELAY_NAME)
+        self.sock, buf = ws_connect(url, {'Authorization': 'Bearer ' + self.key})
+        sys.stderr.write('bridge: relay: connected\n')
+        self.send({'t': 'hello', 'title': RELAY_NAME})
+        EGRESS.relay = self
+        if not EGRESS.token:
+            EGRESS.ask_token()
+        alive = {'on': True}
+
+        def pinger():
+            while alive['on']:
+                time.sleep(25)
+                try: self.send({'t': 'ping'})
+                except Exception: break
+        threading.Thread(target=pinger, daemon=True).start()
+        try:
+            while True:
+                op, payload, buf = ws_read(self.sock, buf)
+                if op == 8:
+                    break
+                if op == 9:
+                    with self.wlock: self.sock.sendall(ws_frame(payload, 10, mask=True))
+                    continue
+                if op != 1:
+                    continue
+                try:
+                    m = json.loads(payload)
+                except ValueError:
+                    continue
+                t, c = m.get('t'), m.get('c')
+                if t == 'req':
+                    threading.Thread(target=self.request, args=(m,), daemon=True).start()
+                elif t == 'open':
+                    threading.Thread(target=self.open, args=(m,), daemon=True).start()
+                elif t == 'msg':
+                    local = self.channels.get(c)
+                    if local:
+                        try:
+                            if 'data' in m:
+                                local.sendall(ws_frame(str(m['data']).encode(), 1, mask=True))
+                            else:
+                                local.sendall(ws_frame(base64.b64decode(m.get('b64', '')), 2, mask=True))
+                        except OSError:
+                            self.drop(c)
+                elif t == 'close':
+                    self.drop(c, tell=False)
+                elif t == 'egress':
+                    EGRESS.set_token(m)
+        finally:
+            alive['on'] = False
+            if EGRESS.relay is self:
+                EGRESS.relay = None
+            for c in list(self.channels):
+                self.drop(c, tell=False)
+            try: self.sock.close()
+            except OSError: pass
+
+    def drop(self, c, tell=True):
+        local = self.channels.pop(c, None)
+        if local:
+            try: local.close()
+            except OSError: pass
+            if tell:
+                try: self.send({'t': 'close', 'c': c})
+                except Exception: pass
+
+    @staticmethod
+    def allowed(path):
+        return isinstance(path, str) and path.startswith('/takeover') and '..' not in path and len(path) < 4096
+
+    def request(self, m):
+        import http.client
+        c = m.get('c')
+        try:
+            if not self.allowed(m.get('path')):
+                raise PermissionError('path')
+            body = base64.b64decode(m['body']) if m.get('body') else None
+            headers = {k: v for k, v in (m.get('headers') or {}).items() if k in ('content-type', 'accept', 'accept-language', 'range', 'if-none-match')}
+            conn = http.client.HTTPConnection(*LOCAL, timeout=20)
+            conn.request(m.get('method', 'GET'), m['path'], body=body, headers=headers)
+            r = conn.getresponse()
+            data = r.read()
+            out = {k.lower(): v for k, v in r.getheaders() if k.lower() in ('content-type', 'cache-control', 'etag', 'last-modified')}
+            self.send({'t': 'res', 'c': c, 'status': r.status, 'headers': out, 'body': base64.b64encode(data).decode()})
+            conn.close()
+        except PermissionError:
+            self.send({'t': 'res', 'c': c, 'status': 404, 'headers': {'content-type': 'application/json'}, 'body': base64.b64encode(b'{"error":"not found"}').decode()})
+        except Exception as e:
+            sys.stderr.write(f'bridge: relay req: {e!r}\n')
+            try: self.send({'t': 'res', 'c': c, 'status': 502, 'headers': {}, 'body': ''})
+            except Exception: pass
+
+    def open(self, m):
+        c, path = m.get('c'), m.get('path')
+        try:
+            if not self.allowed(path):
+                raise PermissionError('path')
+            # The remote screen's websocket goes straight to websockify, as vnc-gate does; everything else to the bridge.
+            if path.split('?')[0].endswith('/vnc/websockify'):
+                host, port, target = VNC_LOCAL[0], VNC_LOCAL[1], '/websockify'
+            else:
+                host, port, target = LOCAL[0], LOCAL[1], path
+            headers = {'Sec-WebSocket-Protocol': m['protocol']} if m.get('protocol') else {}
+            local, buf = ws_connect(f'ws://{host}:{port}{target}', headers)
+            self.channels[c] = local
+            self.send({'t': 'opened', 'c': c})
+            while True:
+                op, payload, buf = ws_read(local, buf)
+                if op == 8:
+                    break
+                if op == 9:
+                    local.sendall(ws_frame(payload, 10, mask=True)); continue
+                if op == 1:
+                    self.send({'t': 'msg', 'c': c, 'data': payload.decode('utf-8', 'replace')})
+                elif op == 2:
+                    self.send({'t': 'msg', 'c': c, 'b64': base64.b64encode(payload).decode()})
+        except Exception as e:
+            if not isinstance(e, (ConnectionError, OSError)):
+                sys.stderr.write(f'bridge: relay open: {e!r}\n')
+        self.drop(c)
+
+
+def relay_main():
+    if not RELAY or not re.match(r'^[a-z0-9][a-z0-9-]{0,62}$', RELAY_NAME):
+        return
+    delay = 2
+    while True:
+        try:
+            key = open(RELAY_KEY_FILE).read().strip() if os.path.exists(RELAY_KEY_FILE) else ''
+            if not key:
+                key = relay_key_r2() or ''
+                if key.startswith('kfk_'):
+                    relay_save_key(key)
+                else:
+                    key = ''
+            if not key:
+                key = relay_enroll()
+                if not key:
+                    time.sleep(30); continue
+            started = time.time()
+            RelayClient(key).run()
+            if time.time() - started > 60:
+                delay = 2
+        except ConnectionError as e:
+            if '401' in str(e) and os.path.exists(RELAY_KEY_FILE):
+                os.remove(RELAY_KEY_FILE)   # the key was removed in the app: enroll again
+                relay_key_r2(b'revoked')
+                sys.stderr.write('bridge: relay: key refused, enrolling again\n')
+            else:
+                sys.stderr.write(f'bridge: relay: {e}\n')
+        except Exception as e:
+            sys.stderr.write(f'bridge: relay: {e!r}\n')
+        time.sleep(delay)
+        delay = min(delay * 2, 60)
+
+
+# ---------- "Use my network" (Sandbank user-network egress) ----------
+# Chrome's only proxy is this bridge: http://127.0.0.1:6090 (cloud-browser starts Chrome with it once the bridge
+# listens there). Each connection goes one of two ways:
+#   default  the way it always went: the Tailscale SOCKS exit node (UPSTREAM=socks5://…), host names
+#            resolved by the exit node; direct when there is no upstream.
+#   user     through the person's own phone or computer: one WebSocket per connection to Sandbank's
+#            /v2/egress/dial (cloud.sandbank.dev docs/egress.md). The device resolves the name; ports 80/443 only.
+# The person's switch is Sandbank's per-owner setting (the Kumomado app, or the assistant's network tool). The relay
+# hands the bridge a short-lived dial token ({t:"egress?"} → {t:"egress", token, dial_url}); a watch socket
+# (?watch=1) pushes {mode, devices} the moment the switch flips or the person's device comes online or leaves.
+# Switching closes every connection still on the other way, so Chrome reconnects through the new one at once.
+# Same rule as Sandbank's own sessions: once traffic went out through the person's device it never silently goes
+# back to the default way; new connections wait up to 60 s for the device, then fail. Turning it off resets that.
+EGRESS_LISTEN = ('127.0.0.1', 6090)
+EGRESS_UPSTREAM = os.environ.get('UPSTREAM', '')   # socks5://127.0.0.1:1055, or empty for direct
+EGRESS_TOKEN_REFRESH_S = 10 * 60
+EGRESS_PIN_WAIT_S = 60
+
+
+class EgressState:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.mode = 'server'
+        self.devices = []          # [{platform, network, paused}]
+        self.pinned = False
+        self.token = None
+        self.dial_url = None
+        self.token_at = 0
+        self.token_event = threading.Event()
+        self.relay = None          # the RelayClient to ask for tokens
+        self.conns = {}            # client socket -> 'user' | 'default'
+
+    def usable(self):
+        return any(not d.get('paused') for d in self.devices)
+
+    def way(self):
+        """Where new connections go now."""
+        return 'user' if self.mode == 'user' and (self.usable() or self.pinned) else 'default'
+
+    def view(self):
+        with self.lock:
+            way = self.way()
+            dev = next((d for d in self.devices if not d.get('paused')), None)
+            return {'useMyNetwork': self.mode == 'user', 'via': ('user' if dev else 'waiting') if way == 'user' else 'default',
+                    'device': {'platform': dev.get('platform'), 'network': dev.get('network')} if dev and way == 'user' else None}
+
+    def ask_token(self):
+        relay = self.relay
+        if relay:
+            try: relay.send({'t': 'egress?'})
+            except Exception: pass
+
+    def set_token(self, m):
+        if m.get('token') and str(m.get('dial_url', '')).startswith(('wss://', 'ws://')):
+            with self.lock:
+                self.token, self.dial_url, self.token_at = m['token'], m['dial_url'].split('?')[0], time.time()
+            self.token_event.set()
+
+    def update(self, mode=None, devices=None):
+        """New mode/devices from the watch socket: switch, closing connections on the way not taken anymore."""
+        with self.lock:
+            before = self.way()
+            if mode in ('user', 'server'):
+                self.mode = mode
+                if mode == 'server':
+                    self.pinned = False
+            if devices is not None:
+                self.devices = [d for d in devices if isinstance(d, dict)]
+            after = self.way()
+            stale = [s for s, w in self.conns.items() if w != after] if after != before else []
+        if after != before:
+            sys.stderr.write(f'bridge: egress: {before} -> {after}\n')
+        for s in stale:
+            try: s.shutdown(socket.SHUT_RDWR)
+            except OSError: pass
+            try: s.close()
+            except OSError: pass
+
+    def track(self, sock, way):
+        with self.lock:
+            self.conns[sock] = way
+
+    def untrack(self, sock):
+        with self.lock:
+            self.conns.pop(sock, None)
+
+
+EGRESS = EgressState()
+
+
+def egress_refresh():
+    """Keeps a fresh dial token while the watch socket stays open (tokens live 15 min; a refused one is renewed at once)."""
+    while True:
+        time.sleep(15)
+        if EGRESS.token and time.time() - EGRESS.token_at > EGRESS_TOKEN_REFRESH_S:
+            EGRESS.ask_token()
+
+
+def egress_fresh_token(timeout=10):
+    """After a dial was refused for its token: ask the relay for a new one and wait for it. True when one came."""
+    old = EGRESS.token
+    EGRESS.token_event.clear()
+    EGRESS.ask_token()
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if EGRESS.token_event.wait(max(deadline - time.time(), 0.1)) and EGRESS.token and EGRESS.token != old:
+            return True
+    return False
+
+
+def egress_watch():
+    """Holds the watch socket while there is a token; mode and devices come from it."""
+    delay = 2
+    while True:
+        if not EGRESS.token or time.time() - EGRESS.token_at > EGRESS_TOKEN_REFRESH_S:
+            EGRESS.token_event.clear()
+            EGRESS.ask_token()
+            if not EGRESS.token_event.wait(30):
+                continue   # no relay, or the relay has no "use my network" (older relay, no Sandbank key): stay default
+        try:
+            sock, buf = ws_connect(EGRESS.dial_url + '?watch=1', {'Authorization': 'Bearer ' + EGRESS.token})
+            sock.settimeout(90)   # the server pings every 20 s
+            delay = 2
+            while True:
+                op, payload, buf = ws_read(sock, buf)
+                if op == 9:
+                    sock.sendall(ws_frame(payload, 10, mask=True)); continue
+                if op == 8:
+                    code = struct.unpack('>H', payload[:2])[0] if len(payload) >= 2 else 1005
+                    if code == 4401:
+                        EGRESS.token = None   # expired: ask for a new one
+                    break
+                if op == 1:
+                    try: m = json.loads(payload)
+                    except ValueError: continue
+                    EGRESS.update(m.get('mode'), m.get('devices'))
+            sock.close()
+        except Exception as e:
+            sys.stderr.write(f'bridge: egress watch: {e}\n')
+            time.sleep(delay)
+            delay = min(delay * 2, 60)
+
+
+def _socks5(host, port, upstream):
+    u = urlparse(upstream)
+    s = socket.create_connection((u.hostname, u.port or 1080), 20)
+    s.sendall(b'\x05\x01\x00')
+    if s.recv(2) != b'\x05\x00':
+        raise ConnectionError('socks: no auth method')
+    name = host.encode('idna') if not re.match(r'^[\d.]+$', host) else None
+    if name is not None:
+        s.sendall(b'\x05\x01\x00\x03' + bytes([len(name)]) + name + struct.pack('>H', port))   # the exit node resolves
+    else:
+        s.sendall(b'\x05\x01\x00\x01' + socket.inet_aton(host) + struct.pack('>H', port))
+    head = b''
+    while len(head) < 5:
+        chunk = s.recv(5 - len(head))
+        if not chunk:
+            raise ConnectionError('socks closed')
+        head += chunk
+    if head[1] != 0:
+        raise ConnectionError(f'socks refused {head[1]}')
+    need = {1: 4 - 1 + 2, 3: head[4] + 2, 4: 16 - 1 + 2}.get(head[3], 0)   # the bound address, after its first byte
+    got = b''
+    while len(got) < need:
+        chunk = s.recv(need - len(got))
+        if not chunk:
+            raise ConnectionError('socks closed')
+        got += chunk
+    s.settimeout(None)
+    return s
+
+
+def _default_upstream(host, port):
+    if EGRESS_UPSTREAM.startswith('socks5'):
+        return _socks5(host, port, EGRESS_UPSTREAM)
+    s = socket.create_connection((host, port), 20)
+    s.settimeout(None)
+    return s
+
+
+class _DialRefused(Exception):
+    def __init__(self, code, reason):
+        super().__init__(f'{code} {reason}')
+        self.code, self.reason = code, reason
+
+
+def _dial(host, port, wait):
+    """A WebSocket stream through the person's device: (socket, leftover). Raises _DialRefused with the close code."""
+    from urllib.parse import quote
+    url = f'{EGRESS.dial_url}?host={quote(host)}&port={port}&wait={wait}'
+    sock, buf = ws_connect(url, {'Authorization': 'Bearer ' + (EGRESS.token or '')}, timeout=20)
+    sock.settimeout(wait + 25)
+    while True:
+        op, payload, buf = ws_read(sock, buf)
+        if op == 9:
+            sock.sendall(ws_frame(payload, 10, mask=True)); continue
+        if op == 8:
+            code = struct.unpack('>H', payload[:2])[0] if len(payload) >= 2 else 1005
+            sock.close()
+            raise _DialRefused(code, payload[2:].decode('utf-8', 'replace'))
+        if op == 1 and json.loads(payload).get('ok'):
+            sock.settimeout(None)
+            return sock, buf
+
+
+def _pump_ws(client, ws, buf):
+    """Bytes both ways between Chrome's socket and a dial WebSocket."""
+    wlock = threading.Lock()
+
+    def up():
+        try:
+            while True:
+                data = client.recv(65536)
+                if not data:
+                    break
+                with wlock: ws.sendall(ws_frame(data, 2, mask=True))
+        except OSError:
+            pass
+        try:
+            with wlock: ws.sendall(ws_frame(b'\x03\xe8', 8, mask=True))
+        except OSError:
+            pass
+    t = threading.Thread(target=up, daemon=True)
+    t.start()
+    try:
+        while True:
+            op, payload, buf = ws_read(ws, buf)
+            if op == 8:
+                break
+            if op == 9:
+                with wlock: ws.sendall(ws_frame(payload, 10, mask=True)); continue
+            if op == 2 and payload:
+                client.sendall(payload)
+    except (OSError, ConnectionError):
+        pass
+    for s in (client, ws):
+        try: s.shutdown(socket.SHUT_RDWR)
+        except OSError: pass
+
+
+def _pump(a, b):
+    def one(src, dst):
+        try:
+            while True:
+                data = src.recv(65536)
+                if not data:
+                    break
+                dst.sendall(data)
+        except OSError:
+            pass
+        try: dst.shutdown(socket.SHUT_WR)
+        except OSError: pass
+    t = threading.Thread(target=one, args=(b, a), daemon=True)
+    t.start()
+    one(a, b)
+    t.join(120)
+    for s in (a, b):
+        try: s.close()
+        except OSError: pass
+
+
+def _read_head(sock):
+    buf = b''
+    while b'\r\n\r\n' not in buf:
+        chunk = sock.recv(65536)
+        if not chunk or len(buf) > 65536:
+            return None, b''
+        buf += chunk
+    head, rest = buf.split(b'\r\n\r\n', 1)
+    return head, rest
+
+
+def egress_client(client):
+    """One connection from Chrome: CONNECT host:port, or a plain-HTTP request with an absolute URL."""
+    upstream = None
+    try:
+        client.settimeout(30)
+        head, rest = _read_head(client)
+        if head is None:
+            return
+        lines = head.decode('latin-1').split('\r\n')
+        method, target = (lines[0].split(' ') + ['', ''])[:2]
+        if method == 'CONNECT':
+            m = re.match(r'^\[?([^\]]+?)\]?:(\d+)$', target)
+            if not m:
+                return client.sendall(b'HTTP/1.1 400 Bad Request\r\n\r\n')
+            host, port, first = m.group(1).lower(), int(m.group(2)), rest
+        else:
+            u = urlparse(target)
+            if u.scheme != 'http' or not u.hostname:
+                return client.sendall(b'HTTP/1.1 400 Bad Request\r\n\r\n')
+            host, port = u.hostname.lower(), u.port or 80
+            path = (u.path or '/') + (('?' + u.query) if u.query else '')
+            # One request per connection: Chrome may send the next request on this socket to another host.
+            kept = [l for l in lines[1:] if not re.match(r'^(proxy-connection|connection|keep-alive|proxy-authorization):', l, re.I)]
+            first = ('\r\n'.join([f'{method} {path} {lines[0].split(" ")[-1]}'] + kept + ['Connection: close']) + '\r\n\r\n').encode('latin-1') + rest
+        client.settimeout(None)
+        with EGRESS.lock:
+            way = EGRESS.way()
+            pinned = EGRESS.pinned
+        if way == 'user':
+            if port not in (80, 443):
+                return client.sendall(b'HTTP/1.1 403 Forbidden\r\n\r\n')
+            EGRESS.track(client, 'user')
+            wait = EGRESS_PIN_WAIT_S if pinned else 5
+            try:
+                try:
+                    ws, buf = _dial(host, port, wait)
+                except _DialRefused as e:
+                    if e.code != 4401 or not egress_fresh_token():
+                        raise
+                    ws, buf = _dial(host, port, wait)   # the token had expired: once more with the new one
+            except _DialRefused as e:
+                if e.code in (4403,) or (e.code in (4404, 4401) and not pinned):
+                    if e.code == 4403:
+                        EGRESS.update(mode='server')
+                    way = 'default'   # turned off, or no device yet and never used: the default way, as Sandbank does
+                else:
+                    sys.stderr.write(f'bridge: egress {host}:{port} refused: {e}\n')
+                    return client.sendall(b'HTTP/1.1 502 Bad Gateway\r\n\r\n')
+            if way == 'user':
+                with EGRESS.lock:
+                    EGRESS.pinned = EGRESS.mode == 'user'
+                if method == 'CONNECT':
+                    client.sendall(b'HTTP/1.1 200 Connection established\r\n\r\n')
+                if first:
+                    ws.sendall(ws_frame(first, 2, mask=True))
+                return _pump_ws(client, ws, buf)
+        EGRESS.track(client, 'default')
+        upstream = _default_upstream(host, port)
+        if method == 'CONNECT':
+            client.sendall(b'HTTP/1.1 200 Connection established\r\n\r\n')
+        if first:
+            upstream.sendall(first)
+        _pump(client, upstream)
+    except Exception as e:
+        if not isinstance(e, (ConnectionError, OSError)):
+            sys.stderr.write(f'bridge: egress: {e!r}\n')
+        try: client.sendall(b'HTTP/1.1 502 Bad Gateway\r\n\r\n')
+        except OSError: pass
+    finally:
+        EGRESS.untrack(client)
+        for s in (client, upstream):
+            if s:
+                try: s.close()
+                except OSError: pass
+
+
+def egress_main():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        srv.bind(EGRESS_LISTEN)
+    except OSError as e:
+        return sys.stderr.write(f'bridge: egress proxy not started: {e}\n')
+    srv.listen(256)
+    threading.Thread(target=egress_watch, daemon=True).start()
+    threading.Thread(target=egress_refresh, daemon=True).start()
+    while True:
+        client, _ = srv.accept()
+        threading.Thread(target=egress_client, args=(client,), daemon=True).start()
+
+
+class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+
+
+if __name__ == '__main__':
+    threading.Thread(target=relay_main, daemon=True).start()
+    threading.Thread(target=egress_main, daemon=True).start()
+    Server(('127.0.0.2', 6083), Handler).serve_forever()

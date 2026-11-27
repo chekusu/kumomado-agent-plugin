@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "kumomado": {
+      "url": "https://api.kumomado.com/mcp"
+    }
+  }
+}

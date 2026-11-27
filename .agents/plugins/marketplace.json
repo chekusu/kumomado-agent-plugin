@@ -1,0 +1,20 @@
+{
+  "name": "kumomado",
+  "interface": {
+    "displayName": "Kumomado"
+  },
+  "plugins": [
+    {
+      "name": "kumomado",
+      "source": {
+        "source": "local",
+        "path": "./plugins/kumomado"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_USE"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "name": "kumomado",
+  "owner": {
+    "name": "Chekusu"
+  },
+  "plugins": [
+    {
+      "name": "kumomado",
+      "source": "plugins/kumomado",
+      "description": "A real Chrome in your agent's cloud environment that you watch live on your phone and take over to sign in."
+    }
+  ]
+}

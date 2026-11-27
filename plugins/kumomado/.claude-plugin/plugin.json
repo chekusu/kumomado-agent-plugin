@@ -1,0 +1,10 @@
+{
+  "name": "kumomado",
+  "version": "0.3.0",
+  "description": "A real Chrome in your agent's cloud environment that you watch live on your phone and take over to sign in.",
+  "author": {
+    "name": "Chekusu"
+  },
+  "license": "MIT",
+  "homepage": "https://kumomado.com"
+}

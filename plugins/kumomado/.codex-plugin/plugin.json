@@ -1,0 +1,28 @@
+{
+  "name": "kumomado",
+  "version": "0.3.0",
+  "description": "A real Chrome in your agent's cloud environment that you watch live on your phone and take over to sign in.",
+  "author": {
+    "name": "Chekusu"
+  },
+  "license": "MIT",
+  "homepage": "https://kumomado.com",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Kumomado",
+    "shortDescription": "A browser for your agent that you watch and take over from your phone.",
+    "longDescription": "A real Chrome in your agent's cloud environment that you watch live on your phone and take over to sign in.",
+    "developerName": "Chekusu",
+    "category": "Productivity",
+    "capabilities": [
+      "Interactive",
+      "Read",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "Set up a Kumomado browser I can watch on my phone",
+      "Open this site in Kumomado and let me sign in"
+    ]
+  }
+}
