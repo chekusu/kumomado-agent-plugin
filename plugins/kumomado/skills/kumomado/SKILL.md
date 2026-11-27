@@ -105,7 +105,13 @@ If your host stops long commands, run it in the background and check its output.
   Ubuntu mirrors for the first install). Tell the person which host was refused.
 - Not Linux (the person's own Mac or PC): this script does not run there yet. Use the browser tools your host already
   has.
-- `bash "$KB" stop` stops Chrome and the bridge; `start` brings them back with the same sign-ins while the container lives.
+- `bash "$KB" stop` saves the sign-ins, then stops Chrome and the bridge; `start` brings them back.
+
+## Sign-ins follow the person
+
+The person's sign-ins are shared by all their Kumomado browsers: once approved, a new browser starts signed in where
+they already are, and a sign-in made in one browser reaches the others within a few minutes (cookies are merged, the
+saved profile is encrypted by the relay). After the person hands back a sign-in, `bash "$KB" sync` shares it at once.
 
 ## Kumomado's own assistant (optional)
 

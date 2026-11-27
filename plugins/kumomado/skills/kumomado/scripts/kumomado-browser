@@ -11,7 +11,8 @@
 #   kumomado-browser handoff "<what the person should do>" [--timeout 900]
 #                                      ask the person to take over in Kumomado (sign in, solve a check) and wait until they
 #                                      hand it back. Exit 0 handed back, 3 not yet (timeout), 4 cancelled, 1 error
-#   kumomado-browser stop              stop Chrome and the bridge
+#   kumomado-browser sync              share this browser's sign-ins with the person's other browsers now (also every 2 min)
+#   kumomado-browser stop              save sign-ins, stop Chrome and the bridge
 #   kumomado-browser install           only install Chrome and the desktop packages
 #
 # Chrome's DevTools endpoint is http://127.0.0.1:9222 (Playwright: chromium.connectOverCDP). Only local processes reach
@@ -21,7 +22,7 @@
 # KUMOMADO_RELAY (default https://api.kumomado.com), KUMOMADO_NAME (machine name, default <agent>-<8 letters>),
 # KUMOMADO_SCREEN (default 1280x800), KUMOMADO_CHROME (a Chrome or Chromium binary to use).
 set -o pipefail
-VERSION=0.4.0
+VERSION=0.5.0
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RELAY="${KUMOMADO_RELAY:-https://api.kumomado.com}"; RELAY="${RELAY%/}"
 if [ -n "$KUMOMADO_HOME" ]; then STATE="$KUMOMADO_HOME"; elif [ -d /workspace ] && [ -w /workspace ]; then STATE=/workspace/kumomado; else STATE="$HOME/.kumomado"; fi
@@ -116,6 +117,8 @@ user_setup() {
     fi
   fi
   PROFILE="$CHROME_DIR/profile"
+  # A profile Chrome never used: the account's sign-ins replace it (sync_once) instead of being merged in.
+  [ -d "$PROFILE" ] || touch "$STATE/profile-fresh"
   mkdir -p "$PROFILE"; [ -n "$RUN_AS" ] && chown -R "$RUN_AS" "$CHROME_DIR"
 }
 user_setup
@@ -225,6 +228,119 @@ try: v = json.loads(sys.stdin.read() or "{}").get(sys.argv[1])
 except ValueError: v = None
 print("" if v is None else v)' "$1"; }
 
+# ---------- the account's sign-ins (one profile shared by all the person's browsers, worker src/profiles.ts) ----------
+# A new container starts from the latest saved profile; a running browser saves when its set of cookies changed (a
+# sign-in or sign-out) or every hour, and when another browser saved first, merges that one's cookies in
+# (profile-sync.py) before saving on top of it. Saved profiles are encrypted by the relay; values never reach the log.
+SYNC_EVERY=120                                  # seconds between syncs
+MERGE_CDP=127.0.0.1:9333                        # a headless Chrome on the downloaded profile, only while merging
+profile_version() { cat "$STATE/profile-version" 2>/dev/null || echo 0; }
+profile_fetch() {   # profile_fetch DIR → the latest profile unpacked in DIR; prints its version
+  local key hdr; key=$(fleet_key) || return 1; hdr=$(mktemp)
+  curl -sS -m 300 -A "$UA" -H "Authorization: Bearer $key" -D "$hdr" -o "$1.tgz" -f "$RELAY/relay/profile" 2>/dev/null ||
+    { rm -f "$hdr" "$1.tgz"; return 1; }
+  mkdir -p "$1" && tar xzf "$1.tgz" -C "$1" && rm -f "$1.tgz" || { rm -f "$hdr" "$1.tgz"; return 1; }
+  tr -d '\r' <"$hdr" | sed -n 's/^x-profile-version: *//Ip' | tail -n 1; rm -f "$hdr"
+}
+profile_head() { local out; out=$(relay_call GET '/relay/profile?head=1') || return 1; [ "${out##*$'\n'}" = 200 ] && json_get version <<<"${out%$'\n'*}"; }
+profile_restore() {   # Chrome stopped: replace the (fresh) local profile with the account's
+  local tmp v; tmp=$(mktemp -d)
+  v=$(profile_fetch "$tmp/p") || { rm -rf "$tmp"; return 1; }
+  rm -rf "$PROFILE" && mv "$tmp/p" "$PROFILE" && rm -rf "$tmp"
+  [ -n "$RUN_AS" ] && chown -R "$RUN_AS" "$PROFILE"
+  echo "$v" >"$STATE/profile-version"; rm -f "$STATE/profile-fresh"
+  say "restored the person's sign-ins (profile version $v)"
+}
+profile_merge() {   # copy in the cookies of the account's latest profile that this browser lacks
+  local tmp v chrome n; tmp=$(mktemp -d); chmod 755 "$tmp"
+  v=$(profile_fetch "$tmp/p") || { rm -rf "$tmp"; return 1; }
+  [ -n "$RUN_AS" ] && chown -R "$RUN_AS" "$tmp/p"
+  chrome=$(find_chrome) || return 1
+  as_user "nohup '$chrome' --headless=new --user-data-dir='$tmp/p' --remote-debugging-address=127.0.0.1 \
+    --remote-debugging-port=${MERGE_CDP#*:} --password-store=basic --no-first-run --proxy-server=socks5://127.0.0.1:9 \
+    $([ -z "$RUN_AS" ] && [ "$(id -u)" -eq 0 ] && echo --no-sandbox) about:blank >/dev/null 2>&1 &"
+  local i; for i in $(seq 1 20); do curl -s -m 2 --noproxy '*' "http://$MERGE_CDP/json/version" >/dev/null && break; sleep 1; done
+  n=$(python3 -I "$HERE/profile-sync.py" merge "http://$MERGE_CDP" "http://$CDP" 2>>"$LOG")
+  local ok=$?
+  pkill -f -- "--user-data-dir=$tmp/p"; sleep 1; pkill -9 -f -- "--user-data-dir=$tmp/p" 2>/dev/null; rm -rf "$tmp"
+  [ $ok -eq 0 ] || return 1
+  echo "$v" >"$STATE/profile-version"
+  [ "${n:-0}" -gt 0 ] && say "merged $n cookies from the person's other browsers (profile version $v)"
+  return 0
+}
+profile_save() {   # profile_save [--if-changed]; PROFILE_FP: fingerprints taken before Chrome was closed
+  local fp ids full since; fp=${PROFILE_FP:-$(python3 -I "$HERE/profile-sync.py" keys "http://$CDP" 2>/dev/null)} || return 1
+  ids=${fp% *}; full=${fp#* }
+  since=$(( $(date +%s) - $(cat "$STATE/profile-saved" 2>/dev/null || echo 0) ))
+  if [ "$1" = --if-changed ] && [ $since -lt 3600 ]; then
+    local saved; saved=$(cat "$STATE/profile-keys" 2>/dev/null)
+    [ "$fp" = "$saved" ] && return 0
+    if [ "$ids" = "${saved% *}" ]; then
+      # Only values changed (sites refresh their cookies all the time): at most every 10 minutes.
+      [ $since -lt 600 ] && return 0
+    else
+      # A sign-in or sign-out. Chrome writes new cookies to disk within about 30 s: save on the next round, once the
+      # set held still.
+      [ "$ids" != "$(cat "$STATE/profile-seen" 2>/dev/null)" ] && { echo "$ids" >"$STATE/profile-seen"; return 0; }
+    fi
+  fi
+  local tmp key code; tmp=$(mktemp -d); key=$(fleet_key) || return 1
+  # Sign-ins only: Local State and the profile folders, without caches and Chrome's lock files.
+  (cd "$PROFILE" && tar cf - --exclude='*/Cache' --exclude='*/Code Cache' --exclude='*/GPUCache' --exclude='*/Dawn*Cache' \
+      --exclude='*/Service Worker/CacheStorage' --exclude='*/Service Worker/ScriptCache' --exclude='*/blob_storage' \
+      --exclude='*/Download Service/Files' --exclude='*/optimization_guide*' 'Local State' Default $(ls -d 'Profile '* 2>/dev/null) 2>/dev/null) |
+    (mkdir -p "$tmp/p" && tar xf - -C "$tmp/p")
+  for db in "$tmp"/p/*/Cookies "$tmp"/p/*/Network/Cookies; do   # Chrome may be writing: only a consistent copy goes up
+    [ -f "$db" ] || continue
+    python3 -I -c 'import sqlite3,sys; assert sqlite3.connect(sys.argv[1]).execute("pragma integrity_check").fetchone()[0]=="ok"' "$db" 2>/dev/null ||
+      { rm -rf "$tmp"; return 1; }
+  done
+  tar czf "$tmp/p.tgz" -C "$tmp/p" . || { rm -rf "$tmp"; return 1; }
+  code=$(curl -sS -m 300 -A "$UA" -X PUT -H "Authorization: Bearer $key" -H 'content-type: application/gzip' \
+    -H "x-profile-base: $(profile_version)" -H "x-profile-browser: $NAME" --data-binary @"$tmp/p.tgz" \
+    -o "$tmp/out" -w '%{http_code}' "$RELAY/relay/profile")
+  if [ "$code" = 200 ]; then
+    json_get version <"$tmp/out" >"$STATE/profile-version"; echo "$fp" >"$STATE/profile-keys"; date +%s >"$STATE/profile-saved"
+    rm -rf "$tmp"; return 0
+  fi
+  rm -rf "$tmp"; [ "$code" = 409 ] && return 9; return 1
+}
+sync_once() {   # pull what other browsers signed in to, then save what this one did
+  [ -s "$STATE/kumomado-key" ] && chrome_running || return 0
+  local remote; remote=$(profile_head)
+  if [ -f "$STATE/profile-fresh" ] && [ -n "$remote" ] && [ "$(python3 -I "$HERE/profile-sync.py" used "http://$CDP" 2>/dev/null)" = 0 ]; then
+    # This container's profile is new and nobody used it yet: take the account's (Chrome restarts once). Once a page
+    # was opened, the account's sign-ins are merged in instead, so nothing done here is lost.
+    pkill -f -- "--user-data-dir=$PROFILE"; sleep 2; pkill -9 -f -- "--user-data-dir=$PROFILE" 2>/dev/null
+    profile_restore; start_chrome; return
+  fi
+  rm -f "$STATE/profile-fresh"
+  [ -n "$remote" ] && [ "$remote" != "$(profile_version)" ] && profile_merge
+  profile_save --if-changed; [ $? -eq 9 ] && profile_merge && profile_save
+  true
+}
+stop_and_save() {   # close Chrome cleanly (it writes every cookie to disk), then save whatever changed
+  [ -s "$STATE/kumomado-key" ] && chrome_running || return 0
+  local remote fp; remote=$(profile_head)
+  [ -n "$remote" ] && [ "$remote" != "$(profile_version)" ] && profile_merge
+  fp=$(python3 -I "$HERE/profile-sync.py" keys "http://$CDP" 2>/dev/null) || return 0
+  python3 -I -c 'import importlib.util,sys
+spec = importlib.util.spec_from_file_location("ps", sys.argv[1]); ps = importlib.util.module_from_spec(spec); spec.loader.exec_module(ps)
+ps.Browser(sys.argv[2]).sock.sendall(ps._frame(b"{\"id\":1,\"method\":\"Browser.close\"}"))' "$HERE/profile-sync.py" "http://$CDP" 2>/dev/null
+  local i; for i in $(seq 1 15); do chrome_running || break; sleep 1; done
+  [ "$fp" = "$(cat "$STATE/profile-keys" 2>/dev/null)" ] && return 0
+  PROFILE_FP="$fp" profile_save; [ $? -eq 9 ] && say "not saved: another browser saved first; sign-ins made here since the last sync are lost"
+  true
+}
+sync_loop() {
+  echo $$ >"$STATE/sync.pid"
+  while sleep "$SYNC_EVERY"; do sync_once >>"$LOG" 2>&1; done
+}
+start_sync() {
+  [ -f "$STATE/sync.pid" ] && kill -0 "$(cat "$STATE/sync.pid")" 2>/dev/null && return 0
+  (nohup "$0" sync-loop >/dev/null 2>&1 &)
+}
+
 handoff() {
   local reason="" timeout=900
   while [ $# -gt 0 ]; do
@@ -288,6 +404,8 @@ status() {
 }
 
 stop() {
+  [ -f "$STATE/sync.pid" ] && kill "$(cat "$STATE/sync.pid")" 2>/dev/null; rm -f "$STATE/sync.pid"
+  stop_and_save >>"$LOG" 2>&1   # what was signed in to here is kept for the person's other browsers
   pkill -f -- "bridge.py $STATE"; pkill -f -- "--user-data-dir=$PROFILE"; sleep 1
   pkill -9 -f -- "--user-data-dir=$PROFILE" 2>/dev/null; say stopped; true
 }
@@ -296,8 +414,11 @@ start() {
   install_deps
   trust_proxy_ca
   start_desktop
+  # Approved before (a key from KUMOMADO_FLEET_KEY or an earlier start): start signed in where the person is.
+  [ -f "$STATE/profile-fresh" ] && [ -s "$STATE/kumomado-key" ] && ! chrome_running && profile_head >/dev/null && profile_restore
   start_chrome
   start_bridge
+  start_sync
   say "Chrome is running (DevTools http://$CDP, screen $SCREEN)"
   link
 }
@@ -310,6 +431,8 @@ case "${1:-start}" in
   do) agent_do "$2" ;;
   handoff) shift; handoff "$@" ;;
   stop) stop ;;
+  sync) sync_once && say "synced (profile version $(profile_version))" ;;
+  sync-loop) sync_loop ;;
   version) echo "$VERSION" ;;
   *) sed -n '2,25p' "$0"; exit 2 ;;
 esac
