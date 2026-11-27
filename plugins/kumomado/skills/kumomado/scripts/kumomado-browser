@@ -22,7 +22,7 @@
 # KUMOMADO_RELAY (default https://api.kumomado.com), KUMOMADO_NAME (machine name, default <agent>-<8 letters>),
 # KUMOMADO_SCREEN (default 1280x800), KUMOMADO_CHROME (a Chrome or Chromium binary to use).
 set -o pipefail
-VERSION=0.5.0
+VERSION=0.5.1
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RELAY="${KUMOMADO_RELAY:-https://api.kumomado.com}"; RELAY="${RELAY%/}"
 if [ -n "$KUMOMADO_HOME" ]; then STATE="$KUMOMADO_HOME"; elif [ -d /workspace ] && [ -w /workspace ]; then STATE=/workspace/kumomado; else STATE="$HOME/.kumomado"; fi
@@ -68,9 +68,11 @@ apt_install() {
   command -v apt-get >/dev/null || return 1
   local src="" opts="-o Acquire::Retries=3 -o Acquire::https::Timeout=20"
   # Fresh images have no package lists, and plain-HTTP archive.ubuntu.com can hang behind an HTTPS-only proxy.
-  if [ -r /etc/os-release ] && . /etc/os-release && [ "$ID" = ubuntu ] && [ "$(dpkg --print-architecture)" = amd64 ]; then
+  # os-release is read in a subshell: sourcing it here would overwrite NAME and VERSION (the machine's name and ours).
+  local os; os=$([ -r /etc/os-release ] && . /etc/os-release && echo "$ID $VERSION_CODENAME")
+  if [ "${os%% *}" = ubuntu ] && [ "$(dpkg --print-architecture)" = amd64 ]; then
     src=/etc/apt/kumomado.list
-    printf 'deb https://mirrors.edge.kernel.org/ubuntu %s main universe\n' "$VERSION_CODENAME" "$VERSION_CODENAME-updates" | $SUDO tee "$src" >/dev/null
+    printf 'deb https://mirrors.edge.kernel.org/ubuntu %s main universe\n' "${os#* }" "${os#* }-updates" | $SUDO tee "$src" >/dev/null
     opts="$opts -o Dir::Etc::sourcelist=$src -o Dir::Etc::sourceparts=-"
   fi
   if [ ! -f "$STATE/apt-updated" ]; then timeout 300 $SUDO apt-get $opts update -q && touch "$STATE/apt-updated" || return 1; fi
