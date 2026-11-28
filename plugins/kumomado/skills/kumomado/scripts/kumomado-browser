@@ -22,7 +22,7 @@
 # KUMOMADO_RELAY (default https://api.kumomado.com), KUMOMADO_NAME (machine name, default <agent>-<8 letters>),
 # KUMOMADO_SCREEN (default 1280x800), KUMOMADO_CHROME (a Chrome or Chromium binary to use).
 set -o pipefail
-VERSION=0.5.1
+VERSION=0.6.0
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RELAY="${KUMOMADO_RELAY:-https://api.kumomado.com}"; RELAY="${RELAY%/}"
 if [ -n "$KUMOMADO_HOME" ]; then STATE="$KUMOMADO_HOME"; elif [ -d /workspace ] && [ -w /workspace ]; then STATE=/workspace/kumomado; else STATE="$HOME/.kumomado"; fi
@@ -307,6 +307,39 @@ profile_save() {   # profile_save [--if-changed]; PROFILE_FP: fingerprints taken
   fi
   rm -rf "$tmp"; [ "$code" = 409 ] && return 9; return 1
 }
+# The account's cookie jar (worker src/cookie-jar.ts): the same sign-ins as cookies, for browsers that cannot load a
+# profile folder (the cloud browsers Kumomado opens at Steel, also for agents). This browser puts its cookies in and takes
+# the ones it lacks. Cookies go from Chrome straight into the request body; nothing is written to disk or the log.
+jar_version() { cat "$STATE/jar-version" 2>/dev/null || echo 0; }
+jar_head() { local out; out=$(relay_call GET '/relay/cookies?head=1') || return 1; [ "${out##*$'\n'}" = 200 ] && json_get version <<<"${out%$'\n'*}"; }
+jar_pull() {   # copy in the jar's cookies this browser lacks, when the jar changed since the last pull
+  local remote key n; remote=$(jar_head) || return 0
+  [ -n "$remote" ] && [ "$remote" != "$(jar_version)" ] || return 0
+  key=$(fleet_key) || return 1
+  n=$(curl -sS -m 120 -A "$UA" -H "Authorization: Bearer $key" -f "$RELAY/relay/cookies" 2>/dev/null |
+    python3 -I "$HERE/profile-sync.py" import "http://$CDP" 2>>"$LOG") || return 1
+  echo "$remote" >"$STATE/jar-version"
+  [ "${n:-0}" -gt 0 ] && say "took $n cookies from the person's cloud browsers (jar version $remote)"
+  return 0
+}
+jar_push() {   # jar_push [--if-changed]: put this browser's cookies in the jar (merged there, never replacing it)
+  local fp since key out; fp=$(python3 -I "$HERE/profile-sync.py" keys "http://$CDP" 2>/dev/null) || return 1
+  since=$(( $(date +%s) - $(cat "$STATE/jar-pushed" 2>/dev/null || echo 0) ))
+  if [ "$1" = --if-changed ]; then
+    local saved; saved=$(cat "$STATE/jar-keys" 2>/dev/null)
+    [ "$fp" = "$saved" ] && return 0
+    # Only values changed: at most every 10 minutes. A sign-in or sign-out goes on this round.
+    [ "${fp% *}" = "${saved% *}" ] && [ $since -lt 600 ] && return 0
+  fi
+  key=$(fleet_key) || return 1
+  out=$(python3 -I "$HERE/profile-sync.py" export "http://$CDP" 2>>"$LOG" |
+    curl -sS -m 120 -A "$UA" -X PUT -H "Authorization: Bearer $key" -H 'content-type: application/json' \
+      -H "x-profile-browser: $NAME" --data-binary @- -f "$RELAY/relay/cookies" 2>/dev/null) || return 1
+  echo "$fp" >"$STATE/jar-keys"; date +%s >"$STATE/jar-pushed"
+  # Our own cookies are in the jar now: the version they made needs no pull (anything newer still does).
+  local v; v=$(json_get version <<<"$out"); [ -n "$v" ] && [ "$(( v - 1 ))" = "$(jar_version)" ] && echo "$v" >"$STATE/jar-version"
+  return 0
+}
 sync_once() {   # pull what other browsers signed in to, then save what this one did
   [ -s "$STATE/kumomado-key" ] && chrome_running || return 0
   local remote; remote=$(profile_head)
@@ -319,12 +352,14 @@ sync_once() {   # pull what other browsers signed in to, then save what this one
   rm -f "$STATE/profile-fresh"
   [ -n "$remote" ] && [ "$remote" != "$(profile_version)" ] && profile_merge
   profile_save --if-changed; [ $? -eq 9 ] && profile_merge && profile_save
+  jar_pull; jar_push --if-changed
   true
 }
 stop_and_save() {   # close Chrome cleanly (it writes every cookie to disk), then save whatever changed
   [ -s "$STATE/kumomado-key" ] && chrome_running || return 0
   local remote fp; remote=$(profile_head)
   [ -n "$remote" ] && [ "$remote" != "$(profile_version)" ] && profile_merge
+  jar_push --if-changed
   fp=$(python3 -I "$HERE/profile-sync.py" keys "http://$CDP" 2>/dev/null) || return 0
   python3 -I -c 'import importlib.util,sys
 spec = importlib.util.spec_from_file_location("ps", sys.argv[1]); ps = importlib.util.module_from_spec(spec); spec.loader.exec_module(ps)

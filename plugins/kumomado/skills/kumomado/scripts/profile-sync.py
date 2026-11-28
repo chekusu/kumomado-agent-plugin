@@ -8,8 +8,12 @@ restarting Chrome or dropping what this browser signed in to itself.
   profile-sync.py keys <DevTools URL>                           two fingerprints: which cookies there are, and
                                                                 the same with their values (hashes only)
   profile-sync.py used <DevTools URL>                           "1" when a page other than a blank one is open
+  profile-sync.py export <DevTools URL>                         this browser's cookies as {"cookies": [...]} on stdout,
+                                                                for the account's cookie jar (piped straight to the relay)
+  profile-sync.py import <DevTools URL>                         copy in the cookies of a {"cookies": [...]} on stdin that
+                                                                this browser lacks; prints how many
 
-Cookie values are never printed.
+Cookie values are never printed, except by export into the pipe to the relay.
 """
 import base64
 import hashlib
@@ -107,9 +111,12 @@ def to_param(c):
 
 def merge(src, dst):
     theirs = Browser(src).call('Storage.getCookies')['cookies']
-    to = Browser(dst)
+    print(set_missing(Browser(dst), theirs))
+
+
+def set_missing(to, cookies):
     ours = {ident(c) for c in to.call('Storage.getCookies')['cookies']}
-    missing = [to_param(c) for c in theirs if ident(c) not in ours]
+    missing = [to_param(c) for c in cookies if isinstance(c, dict) and 'name' in c and 'domain' in c and ident(c) not in ours]
     added = 0
     for i in range(0, len(missing), 200):
         batch = missing[i:i + 200]
@@ -119,7 +126,16 @@ def merge(src, dst):
             for c in batch:   # one bad cookie must not drop the rest
                 try: to.call('Storage.setCookies', {'cookies': [c]}); added += 1
                 except RuntimeError: pass
-    print(added)
+    return added
+
+
+def export(http):
+    json.dump({'cookies': Browser(http).call('Storage.getCookies')['cookies']}, sys.stdout)
+
+
+def import_(http):
+    data = json.load(sys.stdin)
+    print(set_missing(Browser(http), data.get('cookies') or []))
 
 
 def keys(http):
@@ -145,5 +161,9 @@ if __name__ == '__main__':
         keys(sys.argv[2])
     elif len(sys.argv) == 3 and sys.argv[1] == 'used':
         used(sys.argv[2])
+    elif len(sys.argv) == 3 and sys.argv[1] == 'export':
+        export(sys.argv[2])
+    elif len(sys.argv) == 3 and sys.argv[1] == 'import':
+        import_(sys.argv[2])
     else:
         sys.exit(__doc__)

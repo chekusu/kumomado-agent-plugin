@@ -24,8 +24,14 @@ connects `https://api.kumomado.com/mcp`, the person signs in with their Chekusu 
    send it to the person with one line on what to do, then check `browser_handoff_status` every 10 to 30 seconds
    until `done`, and take a snapshot.
 
+5. No browser online, or the task needs several at once (say, comparing many sites in parallel):
+   `cloud_browser_open` (`url` optional) opens a new cloud browser, already signed in to the sites the person signed in
+   to in their other Kumomado browsers, and returns its name (`cb-…`) for `browser_use`. It costs the person's
+   cloud-browser time per minute: close it with `cloud_browser_close` as soon as you are done (one nobody uses closes
+   by itself after 10 minutes). Its sign-ins go back to the person's other browsers.
+
 If `browsers` says there are none, none is online, or the person wants a browser in this environment, start one here
-(below). The one you start joins the same list.
+(below), or open a cloud browser (step 5). The one you start joins the same list.
 
 ## Start a browser in this environment
 
@@ -111,7 +117,8 @@ If your host stops long commands, run it in the background and check its output.
 
 The person's sign-ins are shared by all their Kumomado browsers: once approved, a new browser starts signed in where
 they already are, and a sign-in made in one browser reaches the others within a few minutes (cookies are merged, the
-saved profile is encrypted by the relay). After the person hands back a sign-in, `bash "$KB" sync` shares it at once.
+saved profile and the account's cookie jar are encrypted by the relay). Cloud browsers opened with `cloud_browser_open`
+share the same cookie jar. After the person hands back a sign-in, `bash "$KB" sync` shares it at once.
 
 ## Kumomado's own assistant (optional)
 
