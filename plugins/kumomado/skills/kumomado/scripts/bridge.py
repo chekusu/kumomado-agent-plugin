@@ -126,11 +126,14 @@ def snapshot():
         return None
 
 
-EDITABLE = ("(() => { let e = document.activeElement; while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement;"
-            " if (!e) return false; if (e.isContentEditable) return true; if (e.tagName === 'TEXTAREA') return !e.readOnly && !e.disabled;"
-            " if (e.tagName !== 'INPUT') return false; const t = (e.type || 'text').toLowerCase();"
-            " return !e.readOnly && !e.disabled && !['button','checkbox','color','file','hidden','image','radio','range','reset','submit'].includes(t); })()")
+# A focused field, through shadow roots and same-origin frames (many sign-ins sit in a frame); a cross-origin frame is
+# never one. The same scripts as cloud-live.ts (EDITABLE, FIELD, FOCUS).
+EDITABLE = "(() => { let e = document.activeElement; for (let i = 0; i < 8 && e; i++) { if (e.shadowRoot && e.shadowRoot.activeElement) { e = e.shadowRoot.activeElement; continue; } if (e.tagName === 'IFRAME' || e.tagName === 'FRAME') { let d = null; try { d = e.contentDocument; } catch (_) { d = null; } if (d && d.activeElement && d.activeElement !== d.body) { e = d.activeElement; continue; } } break; } if (!e) return false; if (e.isContentEditable) return true; if (e.tagName === 'TEXTAREA') return !e.readOnly && !e.disabled; if (e.tagName !== 'INPUT') return false; const t = (e.type || 'text').toLowerCase(); return !e.readOnly && !e.disabled && !['button','checkbox','color','file','hidden','image','radio','range','reset','submit'].includes(t); })()"
 
+
+# Finds the field for a value (FIELD(kind) -> 'ok' | 'skip' | 'none'): the focused one when it fits, else the first
+# visible one that does, which it focuses. A username with the focus on a password and no empty username field is 'skip'.
+FIELD = "((kind) => { let e = document.activeElement; for (let i = 0; i < 8 && e; i++) { if (e.shadowRoot && e.shadowRoot.activeElement) { e = e.shadowRoot.activeElement; continue; } if (e.tagName === 'IFRAME' || e.tagName === 'FRAME') { let d = null; try { d = e.contentDocument; } catch (_) { d = null; } if (d && d.activeElement && d.activeElement !== d.body) { e = d.activeElement; continue; } } break; } const docs = [document]; for (let i = 0; i < docs.length && i < 8; i++) for (const f of docs[i].querySelectorAll('iframe,frame')) { try { if (f.contentDocument) docs.push(f.contentDocument); } catch (_) {} } const shown = (x) => { const r = x.getBoundingClientRect(); return r.width > 0 && r.height > 0 && !x.disabled && !x.readOnly && getComputedStyle(x).visibility !== 'hidden'; }; const pw = (x) => !!x && x.tagName === 'INPUT' && (x.type || '').toLowerCase() === 'password'; const textual = (x) => !!x && x.tagName === 'INPUT' && ['text','email','tel',''].includes((x.getAttribute('type') || '').toLowerCase()); const all = (q) => docs.flatMap((d) => Array.from(d.querySelectorAll(q))).filter(shown); const take = (x) => { if (!x) return 'none'; x.focus(); return 'ok'; }; const editable = (() => { let e = document.activeElement; for (let i = 0; i < 8 && e; i++) { if (e.shadowRoot && e.shadowRoot.activeElement) { e = e.shadowRoot.activeElement; continue; } if (e.tagName === 'IFRAME' || e.tagName === 'FRAME') { let d = null; try { d = e.contentDocument; } catch (_) { d = null; } if (d && d.activeElement && d.activeElement !== d.body) { e = d.activeElement; continue; } } break; } if (!e) return false; if (e.isContentEditable) return true; if (e.tagName === 'TEXTAREA') return !e.readOnly && !e.disabled; if (e.tagName !== 'INPUT') return false; const t = (e.type || 'text').toLowerCase(); return !e.readOnly && !e.disabled && !['button','checkbox','color','file','hidden','image','radio','range','reset','submit'].includes(t); })(); if (kind === 'password') { if (pw(e)) return 'ok'; return take(all('input[type=password]')[0]); } if (kind === 'username') { if (editable && !pw(e)) return 'ok'; const inputs = all('input').filter(textual); const named = inputs.find((x) => /user|mail|login|account|phone|id/i.test((x.getAttribute('autocomplete') || '') + ' ' + x.name + ' ' + x.id)); const field = named || inputs[0]; if (pw(e) && (!field || field.value)) return 'skip'; return take(field); } return editable ? 'ok' : 'none'; })"
 
 def screen_mode():
     try:
@@ -203,11 +206,7 @@ def open_fill(kid, ciphertext):
 #   hello also carries "lang" (the phone's language): new tabs open kumomado.com/<lang>/start/.
 IPHONE_UA = ('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) '
              'Version/18.0 Mobile/15E148 Safari/604.1')
-FOCUS = ("(() => { let e = document.activeElement; while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement;"
-         " const ok = " + EDITABLE + "; if (!ok) return {editable: false};"
-         " const t = e.isContentEditable || e.tagName === 'TEXTAREA' ? 'text' : (e.type || 'text').toLowerCase();"
-         " return {editable: true, input: ['email','url','number','tel','search','password'].includes(t) ? t : 'text',"
-         " autocomplete: (e.getAttribute('autocomplete') || '').slice(0, 64) || null, enter: e.getAttribute('enterkeyhint') || null}; })()")
+FOCUS = "(() => { let e = document.activeElement; for (let i = 0; i < 8 && e; i++) { if (e.shadowRoot && e.shadowRoot.activeElement) { e = e.shadowRoot.activeElement; continue; } if (e.tagName === 'IFRAME' || e.tagName === 'FRAME') { let d = null; try { d = e.contentDocument; } catch (_) { d = null; } if (d && d.activeElement && d.activeElement !== d.body) { e = d.activeElement; continue; } } break; } const ok = (() => { let e = document.activeElement; for (let i = 0; i < 8 && e; i++) { if (e.shadowRoot && e.shadowRoot.activeElement) { e = e.shadowRoot.activeElement; continue; } if (e.tagName === 'IFRAME' || e.tagName === 'FRAME') { let d = null; try { d = e.contentDocument; } catch (_) { d = null; } if (d && d.activeElement && d.activeElement !== d.body) { e = d.activeElement; continue; } } break; } if (!e) return false; if (e.isContentEditable) return true; if (e.tagName === 'TEXTAREA') return !e.readOnly && !e.disabled; if (e.tagName !== 'INPUT') return false; const t = (e.type || 'text').toLowerCase(); return !e.readOnly && !e.disabled && !['button','checkbox','color','file','hidden','image','radio','range','reset','submit'].includes(t); })(); if (!ok) return {editable: false}; const t = e.isContentEditable || e.tagName === 'TEXTAREA' ? 'text' : (e.type || 'text').toLowerCase(); return {editable: true, input: ['email','url','number','tel','search','password'].includes(t) ? t : 'text', autocomplete: (e.getAttribute('autocomplete') || '').slice(0, 64) || null, enter: e.getAttribute('enterkeyhint') || null}; })()"
 # What is under a finger at (X, Y): 'link', 'control' (anything else that reacts to a tap) or null. The page turns a
 # tap on one into a haptic on the phone ({"t":"hit"}), since the frame showing what the tap did comes a moment later.
 HIT = ("((X, Y) => { let e = document.elementFromPoint(X, Y);"
@@ -917,7 +916,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             page = front_page()
             if not page or origin_of(page.get('url')) != origin:
                 return self.reply(409, {'error': 'the browser is no longer on the site this was meant for', 'code': 'origin_mismatch'})
-            if cdp_eval(EDITABLE) is not True:
+            kind = data.get('field') if data.get('field') in ('username', 'password') else None
+            found = cdp_eval(FIELD + '(' + json.dumps(kind) + ')')
+            if found == 'skip':
+                return self.reply(200, {'ok': True, 'skipped': True})
+            if found != 'ok':
                 return self.reply(409, {'error': 'no input field has focus', 'code': 'field_not_found'})
             type_text(value)
             del value
