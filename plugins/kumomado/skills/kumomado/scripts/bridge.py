@@ -199,6 +199,8 @@ def open_fill(kid, ciphertext):
 #                   {"t":"text","text"}  {"t":"key","key"}  {"t":"nav","op":"go|back|forward|reload|tab|new|close","text"|"id"}
 #                   {"t":"ask","id":1,"what":"selection"}  {"t":"ack"} (a frame was drawn)
 #   bridge -> page  {"t":"frame","data":<jpeg base64>,"w","h"}  {"t":"page",...}  {"t":"focus",...}  {"t":"answer","id","value"}
+#                   {"t":"hit","kind":"link|control"} (a tap ended on something that reacts: the phone gives a haptic)
+#   hello also carries "lang" (the phone's language): new tabs open kumomado.com/<lang>/start/.
 IPHONE_UA = ('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) '
              'Version/18.0 Mobile/15E148 Safari/604.1')
 FOCUS = ("(() => { let e = document.activeElement; while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement;"
@@ -206,6 +208,34 @@ FOCUS = ("(() => { let e = document.activeElement; while (e && e.shadowRoot && e
          " const t = e.isContentEditable || e.tagName === 'TEXTAREA' ? 'text' : (e.type || 'text').toLowerCase();"
          " return {editable: true, input: ['email','url','number','tel','search','password'].includes(t) ? t : 'text',"
          " autocomplete: (e.getAttribute('autocomplete') || '').slice(0, 64) || null, enter: e.getAttribute('enterkeyhint') || null}; })()")
+# What is under a finger at (X, Y): 'link', 'control' (anything else that reacts to a tap) or null. The page turns a
+# tap on one into a haptic on the phone ({"t":"hit"}), since the frame showing what the tap did comes a moment later.
+HIT = ("((X, Y) => { let e = document.elementFromPoint(X, Y);"
+       " while (e && e.shadowRoot) { const i = e.shadowRoot.elementFromPoint(X, Y); if (!i || i === e) break; e = i; }"
+       " if (!e || !e.closest) return null;"
+       " const c = e.closest('a[href],button,input,select,textarea,label,summary,[role=button],[role=link],[role=tab],[role=menuitem],[role=checkbox],[role=switch],[onclick],[contenteditable]');"
+       " if (c) return c.tagName === 'A' || c.getAttribute('role') === 'link' ? 'link' : 'control';"
+       " return getComputedStyle(e).cursor === 'pointer' ? 'control' : null; })")
+# The page a new browser and a new tab open: Kumomado's own, in the phone's language (kumomado.com/start, 23 languages).
+START_LOCALES = {'ar', 'bn', 'de', 'es', 'fr', 'hi', 'id', 'it', 'ja', 'ko', 'ms', 'nl', 'pl', 'pt-br', 'ru', 'sv', 'th',
+                 'tr', 'uk', 'vi', 'zh-hans', 'zh-hant'}
+
+
+def start_url(lang=None):
+    l = (lang or '').lower()
+    if l.startswith('zh'):
+        path = 'zh-hant' if re.search(r'hant|tw|hk|mo', l) else 'zh-hans'
+    elif l.startswith('pt'):
+        path = 'pt-br'
+    else:
+        path = l.split('-')[0]
+    return 'https://kumomado.com/' + (path + '/' if path in START_LOCALES else '') + 'start/'
+
+
+def blank(url):
+    return not url or url in ('about:blank', 'chrome://newtab/', 'chrome://new-tab-page/')
+
+
 SELECTION = "(() => { const s = String(window.getSelection() || ''); if (s) return s; const e = document.activeElement;" \
             " return e && typeof e.selectionStart === 'number' ? e.value.slice(e.selectionStart, e.selectionEnd) : ''; })()"
 # xdotool-style names -> CDP key events (key, code, windowsVirtualKeyCode, text)
@@ -398,6 +428,8 @@ class LiveSession:
         self.last_sent_state = None
         self.person_at = 0.0         # the person's last touch, key or text (shared screen, spec 2.5)
         self.agent_tabs = {}         # tabs the assistant changed lately: target id -> time
+        self.lang = None             # the phone's language (hello): the start page's
+        self.tap = None              # the finger down now: {'x', 'y', 'at', 'kind'} until it moves away or lifts
 
     # ---- to the page ----
     def send(self, obj):
@@ -493,7 +525,7 @@ class LiveSession:
         try:
             pages = self.pages()
             if not pages:
-                t = self.cdp.call('Target.createTarget', {'url': 'about:blank'})['targetId']
+                t = self.cdp.call('Target.createTarget', {'url': start_url(self.lang)})['targetId']
                 return self.attach(t)
             ids = [p['targetId'] for p in pages]
             if self.session and self.target in ids and pages[0]['targetId'] == self.target:
@@ -559,6 +591,27 @@ class LiveSession:
         self.cdp.call('Input.dispatchKeyEvent', down, s)
         self.cdp.call('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': key, 'code': code, 'windowsVirtualKeyCode': vk}, s)
 
+    def look_under(self, points):
+        """A finger went down: looks (off this thread) at what is under it, for the haptic when the tap ends."""
+        if len(points) != 1:
+            self.tap = None
+            return
+        tap = self.tap = {'x': points[0]['x'], 'y': points[0]['y'], 'at': time.time(), 'kind': None}
+        session = self.session
+
+        def run():
+            try:
+                kind = self.evaluate(f"{HIT}({tap['x']:.1f}, {tap['y']:.1f})") if session == self.session else None
+            except Exception:
+                return
+            if kind not in ('link', 'control'):
+                return
+            tap['kind'] = kind
+            if tap.get('ended'):   # the finger lifted before the answer came
+                try: self.send({'t': 'hit', 'kind': kind})
+                except Exception: pass
+        threading.Thread(target=run, daemon=True).start()
+
     def focus_later(self, delay):
         def run():
             time.sleep(delay)
@@ -593,7 +646,7 @@ class LiveSession:
                 return False
             self.attach(tid)
         elif op == 'new':
-            tid = self.cdp.call('Target.createTarget', {'url': 'about:blank'})['targetId']
+            tid = self.cdp.call('Target.createTarget', {'url': start_url(self.lang)})['targetId']
             self.attach(tid)
             self.agent_tabs.pop(tid, None)
         elif op == 'close':
@@ -602,7 +655,7 @@ class LiveSession:
             if not any(p['targetId'] == tid for p in pages):
                 return False
             if len(pages) == 1:
-                self.cdp.call('Target.createTarget', {'url': 'about:blank'})
+                self.cdp.call('Target.createTarget', {'url': start_url(self.lang)})
             self.cdp.call('Target.closeTarget', {'targetId': tid})
             if tid == self.target:
                 self.follow_front(0.5)
@@ -622,6 +675,8 @@ class LiveSession:
             size = (max(200, min(w, 1600)), max(200, min(h, 2400)), max(1.0, min(dpr, 3.0)))
             first = self.size is None
             self.size = size
+            if isinstance(msg.get('lang'), str):
+                self.lang = msg['lang'][:35]
             if first:
                 self.cdp = CDPConnection(self.on_event)
                 self.cdp.call('Target.setDiscoverTargets', {'discover': True})
@@ -629,8 +684,12 @@ class LiveSession:
                 front = front_page()
                 tid = front['id'] if front and any(p['targetId'] == front['id'] for p in pages) else (pages[0]['targetId'] if pages else None)
                 if not tid:
-                    tid = self.cdp.call('Target.createTarget', {'url': 'about:blank'})['targetId']
+                    tid = self.cdp.call('Target.createTarget', {'url': start_url(self.lang)})['targetId']
                 self.attach(tid)
+                # A browser that shows nothing yet (just started) opens Kumomado's start page, which shows how it works.
+                if len(pages) <= 1 and blank(next((p.get('url') for p in pages if p['targetId'] == tid), '')) and self.session:
+                    try: self.cdp.call('Page.navigate', {'url': start_url(self.lang)}, self.session)
+                    except Exception: pass
             elif self.session:
                 w, h, dpr = size
                 self.cdp.call('Emulation.setDeviceMetricsOverride', {'width': w, 'height': h, 'deviceScaleFactor': dpr, 'mobile': True,
@@ -657,10 +716,22 @@ class LiveSession:
                 # Input only reaches a tab that is in front; another client (the assistant) may have brought another up.
                 try: self.cdp.call('Page.bringToFront', None, self.session, wait=False)
                 except Exception: pass
+                self.look_under(points)
+            elif kind == 'touchMove' and self.tap:
+                p = points[0] if points else None
+                if len(points) != 1 or not p or abs(p['x'] - self.tap['x']) + abs(p['y'] - self.tap['y']) > 12:
+                    self.tap = None
             # Never wait: a renderer that holds a touch must not stall the page's other messages.
             self.cdp.call('Input.dispatchTouchEvent', {'type': kind, 'touchPoints': points}, self.session, wait=False)
             if kind == 'touchEnd':
+                tap, self.tap = self.tap, None
+                if tap and time.time() - tap['at'] < 0.8:
+                    tap['ended'] = True
+                    if tap.get('kind'):
+                        self.send({'t': 'hit', 'kind': tap['kind']})
                 self.focus_later(0.35)
+            elif kind == 'touchCancel':
+                self.tap = None
         elif t == 'text':
             text = msg.get('text')
             if isinstance(text, str) and 0 < len(text) <= 10000:
@@ -1075,7 +1146,7 @@ const liveAsk = (m) => new Promise((resolve) => {
   const id = ++askNo; m.ask = id;
   asks.set(id, resolve); setTimeout(() => { if (asks.delete(id)) resolve(null); }, 8000); liveSend(m);
 });
-const hello = () => liveSend({ t: "hello", w: Math.round(screen.clientWidth), h: Math.round(screen.clientHeight), dpr: Math.min(window.devicePixelRatio || 2, 3) });
+const hello = () => liveSend({ t: "hello", w: Math.round(screen.clientWidth), h: Math.round(screen.clientHeight), dpr: Math.min(window.devicePixelRatio || 2, 3), lang: (navigator.language || "").slice(0, 35) });
 new ResizeObserver(() => { if (!liveOn) return; clearTimeout(resizeTimer); resizeTimer = setTimeout(hello, 250); }).observe(screen);
 function startLive() {
   if (ended) return;
@@ -1098,6 +1169,8 @@ function startLive() {
       tellApp(m.editable ? { type: "keyboard", show: true, input: m.input || "text", ...(m.autocomplete ? { autocomplete: m.autocomplete } : {}), ...(m.enter ? { enter: m.enter } : {}) } : { type: "keyboard", show: false });
     } else if (m.t === "answer") {
       const r = asks.get(m.id); if (r) { asks.delete(m.id); r(m.value); }
+    } else if (m.t === "hit") {
+      tellApp({ type: "hit", kind: m.kind === "link" ? "link" : "control" });
     } else if (m.t === "agent") {
       showAgent(m);
     }
