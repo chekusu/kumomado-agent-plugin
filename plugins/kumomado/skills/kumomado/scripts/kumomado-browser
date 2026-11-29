@@ -4,7 +4,10 @@
 # and takes over to sign in. Part of the Kumomado agent plugin (chekusu/kumomado worker/agent-plugin).
 #
 #   kumomado-browser [start]           install what is missing, start Chrome + the phone bridge, join the relay
-#   kumomado-browser link              the code the person approves in Kumomado (once per machine), or "connected"
+#   kumomado-browser link              join the person's account, or "connected": with the agent signed in to their Kumomado
+#                                      account (a token from the MCP tool browser_link_machine in KUMOMADO_LINK_TOKEN, or
+#                                      the plugin's own sign-in) the browser just appears in their app; otherwise it prints
+#                                      a code the person approves in Kumomado (once per machine)
 #   kumomado-browser status            Chrome, bridge, relay
 #   kumomado-browser do '<json>'       read or act in the browser: {"action":"snapshot"} | tabs | navigate {url} |
 #                                      click {ref} | type {ref?, text, submit?} | key {key} | scroll {dy} | back | new_tab {url}
@@ -20,9 +23,10 @@
 #
 # Environment: KUMOMADO_HOME (state; default /workspace/kumomado if /workspace exists, else ~/.kumomado),
 # KUMOMADO_RELAY (default https://api.kumomado.com), KUMOMADO_NAME (machine name, default <agent>-<8 letters>),
-# KUMOMADO_SCREEN (default 1280x800), KUMOMADO_CHROME (a Chrome or Chromium binary to use).
+# KUMOMADO_SCREEN (default 1280x800), KUMOMADO_CHROME (a Chrome or Chromium binary to use), KUMOMADO_LINK_TOKEN (a
+# one-time token from browser_link_machine: join the person's account without a code).
 set -o pipefail
-VERSION=0.6.0
+VERSION=0.7.0
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RELAY="${KUMOMADO_RELAY:-https://api.kumomado.com}"; RELAY="${RELAY%/}"
 if [ -n "$KUMOMADO_HOME" ]; then STATE="$KUMOMADO_HOME"; elif [ -d /workspace ] && [ -w /workspace ]; then STATE=/workspace/kumomado; else STATE="$HOME/.kumomado"; fi
@@ -201,14 +205,59 @@ relay_state() {   # connected | waiting <code> | starting
   echo starting
 }
 
+# ---------- joining the person's account without a code ----------
+# The agent is signed in to the person's Kumomado account (its MCP sign-in), so it can ask Kumomado for a one-time
+# token (browser_link_machine) and this machine trades it for its key: the browser then just shows in their app.
+mcp_bridge() {   # the plugin's own MCP bridge (kumomado-mcp.mjs), when this host signed in with it
+  local f
+  for f in "${CLAUDE_PLUGIN_ROOT:+$CLAUDE_PLUGIN_ROOT/scripts/kumomado-mcp.mjs}" "$HERE/../../../scripts/kumomado-mcp.mjs"; do
+    [ -n "$f" ] && [ -f "$f" ] && { echo "$f"; return 0; }
+  done
+  return 1
+}
+
+auto_token() {   # a token from the plugin's MCP bridge if it is signed in; nothing (and no prompt) otherwise
+  local mjs out
+  command -v node >/dev/null || return 1
+  mjs=$(mcp_bridge) || return 1
+  timeout 20 node "$mjs" status 2>/dev/null | grep -q '^Connected' || return 1
+  out=$(timeout 30 node "$mjs" call browser_link_machine '{}' 2>/dev/null) || return 1
+  grep -o 'klt_[A-Za-z0-9_-]*' <<<"$out" | head -n 1
+}
+
+join_account() {   # join_account [TOKEN]: trade a one-time token for this machine's key; 0 when joined
+  [ -s "$STATE/kumomado-key" ] && return 0
+  local token="${1:-$KUMOMADO_LINK_TOKEN}" out code
+  [ -n "$token" ] || token=$(auto_token) || true
+  [ -n "$token" ] || return 1
+  out=$(curl -sS -m 30 -A "$UA" -X POST -H 'content-type: application/json' \
+    --data-binary "{\"token\":$(json_str "$token"),\"label\":$(json_str "$NAME")}" -w '\n%{http_code}' "$RELAY/relay/enroll/token") || return 1
+  code=${out##*$'\n'}
+  case "$code" in
+    200) ;;
+    402) say "the person's plan allows one browser and another is there: they delete it in Kumomado first"; return 1 ;;
+    410) say "that token was used or has expired: ask browser_link_machine for a new one"; return 1 ;;
+    *) say "could not join the person's account ($code)"; return 1 ;;
+  esac
+  local key; key=$(json_get key <<<"${out%$'\n'*}")
+  [[ "$key" == kfk_* ]] || return 1
+  (umask 077; printf '%s' "$key" >"$STATE/kumomado-key")
+  # A bridge waiting for an approve code does not look for the key again: restart it so it connects now.
+  if bridge_running; then pkill -f -- "bridge.py $STATE"; sleep 1; rm -f "$STATE/kumomado-enroll"; start_bridge; fi
+  say "joined the person's Kumomado account"
+}
+
 link() {
   local s i
+  [ -s "$STATE/kumomado-key" ] || join_account || true
   for i in $(seq 1 20); do s=$(relay_state); [ "$s" != starting ] && break; sleep 1; done
   case "$s" in
     connected) echo "connected: this browser is \"$NAME\" in the person's Kumomado app" ;;
     waiting*)
       local code=${s#waiting }
       echo "approve: $code"
+      echo "(If you have the Kumomado MCP tools, skip the code: call browser_link_machine and run"
+      echo " KUMOMADO_LINK_TOKEN=<token> bash \"\$KB\" link; the browser then appears in the person's app by itself.)"
       echo "The person opens Kumomado on their phone, taps Add a browser (the + at the end of the list) and types $code"
       echo "(or opens $RELAY/approve?code=$code on the phone). The code changes every 10 minutes."
       ;;
@@ -451,6 +500,8 @@ start() {
   install_deps
   trust_proxy_ca
   start_desktop
+  # Signed in to the person's account (a link token, or the plugin's own MCP sign-in): join it without a code.
+  [ -s "$STATE/kumomado-key" ] || [ -n "$KUMOMADO_FLEET_KEY" ] || join_account || true
   # Approved before (a key from KUMOMADO_FLEET_KEY or an earlier start): start signed in where the person is.
   [ -f "$STATE/profile-fresh" ] && [ -s "$STATE/kumomado-key" ] && ! chrome_running && profile_head >/dev/null && profile_restore
   start_chrome

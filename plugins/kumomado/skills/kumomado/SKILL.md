@@ -39,21 +39,30 @@ Everything here goes through `scripts/kumomado-browser` next to this file (in a 
 `${CLAUDE_PLUGIN_ROOT}/skills/kumomado/scripts/kumomado-browser`). Below, `$KB` is that path. It needs Linux
 (Debian or Ubuntu) with root or sudo, Python 3 and curl. Talk to the person in the language they write to you in.
 
-## 1. Start the browser
+## 1. Start the browser, in the person's account
+
+If you have the Kumomado MCP tools, first call `browser_link_machine`: it returns a one-time token (10 minutes) that
+adds this machine to the person's Kumomado account. Then:
 
 ```sh
-bash "$KB" start
+KUMOMADO_LINK_TOKEN=<token> bash "$KB" start
 ```
 
-The first run installs Chrome and a virtual screen (1 to 3 minutes). It prints either `connected` or a code:
+Keep the token to that command (do not show it to the person or anyone else). The browser then appears on the
+person's Kumomado home screen by itself under this machine's name: there is nothing for them to copy or type. Tell
+them it is there. (If your host runs the plugin's own MCP bridge, `kumomado-mcp.mjs`, signed in, `start` gets the
+token itself and you can leave it out.)
+
+Without the MCP tools, run `bash "$KB" start` alone. The first run installs Chrome and a virtual screen (1 to 3
+minutes). It prints either `connected` or a code:
 
 ```
 approve: ABCD-EFGH
 ```
 
-## 2. The person approves this machine (once)
+## 2. No MCP sign-in: the person approves this machine (once)
 
-Give them the code and these steps:
+Only when step 1 printed a code. Give them the code and these steps:
 
 1. Install Kumomado on their iPhone and open it.
 2. Tap "Add a browser" (the + at the end of the list) and type the 8-character code. If they are not signed in yet, the same sheet signs them in with
@@ -61,9 +70,11 @@ Give them the code and these steps:
 3. Or open `https://api.kumomado.com/approve?code=ABCD-EFGH` on the phone: it opens the app with the code filled in.
 
 Run `bash "$KB" link` until it says `connected` (the code changes every 10 minutes; give them the new one if it
-does). The browser now shows on their home screen under this machine's name; they tap it to watch.
+does). The browser now shows on their home screen under this machine's name; they tap it to watch. If you get the MCP
+tools meanwhile, `KUMOMADO_LINK_TOKEN=<token> bash "$KB" link` joins at once instead.
 
-The approval is kept in the state folder (`/workspace/kumomado` or `~/.kumomado`). A fresh container asks again.
+The approval is kept in the state folder (`/workspace/kumomado` or `~/.kumomado`). A fresh container asks again (with
+the MCP tools, call `browser_link_machine` again: still nothing for the person to do).
 
 ## 3. Use the browser
 
