@@ -26,7 +26,7 @@
 # KUMOMADO_SCREEN (default 1280x800), KUMOMADO_CHROME (a Chrome or Chromium binary to use), KUMOMADO_LINK_TOKEN (a
 # one-time token from browser_link_machine: join the person's account without a code).
 set -o pipefail
-VERSION=0.7.0
+VERSION=0.7.1
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RELAY="${KUMOMADO_RELAY:-https://api.kumomado.com}"; RELAY="${RELAY%/}"
 if [ -n "$KUMOMADO_HOME" ]; then STATE="$KUMOMADO_HOME"; elif [ -d /workspace ] && [ -w /workspace ]; then STATE=/workspace/kumomado; else STATE="$HOME/.kumomado"; fi
@@ -192,8 +192,10 @@ start_bridge() {
   bridge_running && return 0
   [ -n "$KUMOMADO_FLEET_KEY" ] && [ ! -s "$STATE/kumomado-key" ] &&
     (umask 077; printf '%s' "$KUMOMADO_FLEET_KEY" >"$STATE/kumomado-key")
+  # The whole subshell lets go of our stdout: `cd && nohup …&` backgrounds a subshell that waits on the bridge, and if it
+  # kept our stdout, `kumomado-browser start | tail` (or a host reading the output) would never see it end.
   (cd "$STATE" && KUMOMADO_RELAY="$RELAY" KUMOMADO_NAME="$NAME" KUMOMADO_KEY_R2="" nohup python3 -I "$HERE/bridge.py" "$STATE" \
-    >>"$STATE/bridge.log" 2>&1 &)
+    >>"$STATE/bridge.log" 2>&1 &) </dev/null >/dev/null 2>&1
 }
 
 # ---------- relay ----------
@@ -424,7 +426,8 @@ sync_loop() {
 }
 start_sync() {
   [ -f "$STATE/sync.pid" ] && kill -0 "$(cat "$STATE/sync.pid")" 2>/dev/null && return 0
-  (nohup "$0" sync-loop >/dev/null 2>&1 &)
+  # bash "$0": a plugin install may drop the executable bit, and then nohup "$0" fails and nothing ever syncs.
+  (nohup bash "$0" sync-loop </dev/null >/dev/null 2>&1 &)
 }
 
 handoff() {

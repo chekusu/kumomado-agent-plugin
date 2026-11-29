@@ -1,6 +1,6 @@
 {
   "name": "kumomado",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "Your own browsers, already signed in, for any agent: it picks the right one itself, you watch it live on your phone and take over to sign in.",
   "author": {
     "name": "Chekusu"
