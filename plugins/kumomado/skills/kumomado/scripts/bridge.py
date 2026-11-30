@@ -201,7 +201,8 @@ def open_fill(kid, ciphertext):
 #   page -> bridge  {"t":"hello","w":390,"h":700,"dpr":3}  {"t":"touch","type":"touchStart|touchMove|touchEnd|touchCancel","points":[{"x","y","id"}]}
 #                   {"t":"text","text"}  {"t":"key","key"}  {"t":"nav","op":"go|back|forward|reload|tab|new|close","text"|"id"}
 #                   {"t":"ask","id":1,"what":"selection"}  {"t":"ack"} (a frame was drawn)
-#                   {"t":"select","x","y"} (a long press: select the word there, or put the caret in a field there)
+#                   {"t":"select","x","y","ask"?} (a long press: select the word there, or put the caret in a field there;
+#                   the answer says what was under it: text | field (it took the focus) | focused | selected | none)
 #   bridge -> page  {"t":"frame","data":<jpeg base64>,"w","h"}  {"t":"page",...}  {"t":"focus",...}  {"t":"answer","id","value"}
 #                   {"t":"hit","kind":"link|control"} (a tap ended on something that reacts: the phone gives a haptic)
 #   hello also carries "lang" (the phone's language): new tabs open kumomado.com/<lang>/start/.
@@ -236,11 +237,10 @@ def blank(url):
     return not url or url in ('about:blank', 'chrome://newtab/', 'chrome://new-tab-page/')
 
 
-# What a long press lands on (x, y): 'field' takes the caret (a click), 'text' is selected by PICK.
-UNDER = "((x, y) => { let e = document.elementFromPoint(x, y); while (e && e.shadowRoot) { const i = e.shadowRoot.elementFromPoint(x, y); if (!i || i === e) break; e = i; }" \
-        " if (!e) return 'none'; if (e.isContentEditable) return 'field'; if (e.tagName === 'TEXTAREA') return e.readOnly || e.disabled ? 'text' : 'field';" \
-        " if (e.tagName === 'INPUT') { const t = (e.type || 'text').toLowerCase(); return e.readOnly || e.disabled || ['button','checkbox','color','file','hidden','image','radio','range','reset','submit'].includes(t) ? 'none' : 'field'; }" \
-        " return 'text'; })"
+# What a long press lands on (x, y): 'text' is selected by PICK; 'field' (not focused) takes the focus and the caret with a
+# click; 'focused' moves the caret there; 'selected' (a field with a selection, say after Select All) keeps it, so Paste
+# replaces it.
+UNDER = "((x, y) => { let e = document.elementFromPoint(x, y); while (e && e.shadowRoot) { const i = e.shadowRoot.elementFromPoint(x, y); if (!i || i === e) break; e = i; } if (!e) return 'none'; let field = e.isContentEditable; if (e.tagName === 'TEXTAREA') { if (e.readOnly || e.disabled) return 'text'; field = true; } if (e.tagName === 'INPUT') { const t = (e.type || 'text').toLowerCase(); if (e.readOnly || e.disabled || ['button','checkbox','color','file','hidden','image','radio','range','reset','submit'].includes(t)) return 'none'; field = true; } if (!field) return 'text'; let a = document.activeElement; while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement; if (!a || !(a === e || (e.isContentEditable && a.contains(e)))) return 'field'; const picked = typeof a.selectionStart === 'number' ? a.selectionStart !== a.selectionEnd : !getSelection().isCollapsed; return picked ? 'selected' : 'focused'; })"
 # Selects the word at (x, y), or all of a user-select: all block, the way a double click would, without clicking: a long
 # press on a link or a button must not activate it.
 PICK = "((x, y) => { const r = document.caretRangeFromPoint(x, y); if (!r) return; const s = getSelection(); for (let a = r.startContainer.nodeType === 3 ? r.startContainer.parentElement : r.startContainer; a && a.nodeType === 1; a = a.parentElement) { const cs = getComputedStyle(a); if ((cs.userSelect || cs.webkitUserSelect) === 'all') { const all = document.createRange(); all.selectNodeContents(a); s.removeAllRanges(); s.addRange(all); return; } } s.removeAllRanges(); s.addRange(r); s.modify('move', 'forward', 'character'); s.modify('move', 'backward', 'word'); s.modify('extend', 'forward', 'word'); })"
@@ -579,11 +579,13 @@ class LiveSession:
             if under == 'text':
                 self.evaluate(f'{PICK}({x}, {y})')
         except Exception:
-            return
-        if under == 'field':
+            return 'none'
+        if under in ('field', 'focused'):
             for kind in ('mousePressed', 'mouseReleased'):
                 self.cdp.call('Input.dispatchMouseEvent', {'type': kind, 'x': x, 'y': y, 'button': 'left', 'clickCount': 1}, self.session)
+        if under == 'field':
             self.focus_later(0.2)
+        return under if under in ('text', 'field', 'focused', 'selected') else 'none'
 
     def evaluate(self, expression):
         r = self.cdp.call('Runtime.evaluate', {'expression': expression, 'returnByValue': True}, self.session)
@@ -771,7 +773,9 @@ class LiveSession:
                 self.send({'t': 'answer', 'id': msg['ask'], 'value': bool(ok)})
         elif t == 'select':
             self.person_at = time.time()
-            self.select_at(float(msg.get('x') or 0), float(msg.get('y') or 0))
+            under = self.select_at(float(msg.get('x') or 0), float(msg.get('y') or 0))
+            if msg.get('ask'):
+                self.send({'t': 'answer', 'id': msg['ask'], 'value': under})
         elif t == 'ask':
             value = None
             if msg.get('what') == 'selection':
@@ -1265,9 +1269,13 @@ screen.addEventListener("touchstart", (e) => {
     pressTimer2 = setTimeout(() => {
       if (!pressAt) return;
       longPress = true;
+      const page = pressAt.page;
       liveSend({ t: "touch", type: "touchCancel", points: [] });
-      liveSend({ t: "select", x: pressAt.at.x, y: pressAt.at.y });
-      tellApp({ type: "press", x: pressAt.page.x, y: pressAt.page.y });
+      // A field that takes the focus now brings the keyboard up, which would close a menu opened at once: the menu
+      // waits for it. Anywhere else (or a field already focused) it opens straight away.
+      liveAsk({ t: "select", x: pressAt.at.x, y: pressAt.at.y }).then((under) => {
+        setTimeout(() => tellApp({ type: "press", x: page.x, y: page.y }), under === "field" ? 700 : 0);
+      });
     }, 550);
   } else pressAt = null;
 }, liveOpts);
