@@ -150,7 +150,9 @@ def used(http):
     # Pages, not cookies: Chrome's own background requests leave a few Google cookies in a profile nobody used.
     pages = json.load(_open(http.rstrip('/') + '/json/list', timeout=5))
     blank = ('about:blank', 'chrome://newtab/', 'chrome://new-tab-page/', '')
-    busy = any(p.get('type') == 'page' and p.get('url') not in blank for p in pages)
+    # Kumomado's welcome page (kumomado.com/<lang>/start/) is what the app opens in a new browser: still unused.
+    welcome = lambda u: u.startswith('https://kumomado.com/') and u.rstrip('/').endswith('/start')
+    busy = any(p.get('type') == 'page' and p.get('url') not in blank and not welcome(p.get('url', '')) for p in pages)
     print(1 if busy else 0)
 
 

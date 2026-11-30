@@ -30,7 +30,7 @@
 # KUMOMADO_SCREEN (default 1280x800), KUMOMADO_CHROME (a Chrome or Chromium binary to use), KUMOMADO_LINK_TOKEN (a
 # one-time token from browser_link_machine: join the person's account without a code).
 set -o pipefail
-VERSION=0.8.0
+VERSION=0.8.1
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RELAY="${KUMOMADO_RELAY:-https://api.kumomado.com}"; RELAY="${RELAY%/}"
 if [ -n "$KUMOMADO_HOME" ]; then STATE="$KUMOMADO_HOME"; elif [ -d /workspace ] && [ -w /workspace ]; then STATE=/workspace/kumomado; else STATE="$HOME/.kumomado"; fi
