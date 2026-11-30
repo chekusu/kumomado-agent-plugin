@@ -1597,6 +1597,8 @@ class RelayClient:
         sys.stderr.write('bridge: relay: connected\n')
         self.send({'t': 'hello', 'title': RELAY_NAME})
         EGRESS.relay = self
+        WHERE.key = self.key
+        WHERE.soon()
         if not EGRESS.token:
             EGRESS.ask_token()
         alive = {'on': True}
@@ -1820,6 +1822,7 @@ class EgressState:
             stale = [s for s, w in self.conns.items() if w != after] if after != before else []
         if after != before:
             sys.stderr.write(f'bridge: egress: {before} -> {after}\n')
+            WHERE.soon(3)
         for s in stale:
             try: s.shutdown(socket.SHUT_RDWR)
             except OSError: pass
@@ -2097,6 +2100,62 @@ def egress_client(client):
                 except OSError: pass
 
 
+# ---------- Where this browser goes online ----------
+# The app shows each browser's country (its exit's flag). Only a request that leaves the way Chrome's pages leave shows
+# it: through this bridge's proxy (127.0.0.1:6090) when there is an upstream (the Tailscale exit) or the person's own
+# network is on, else the machine's own way out, the same one Chrome takes. The relay reads the country off that
+# request (POST /relay/where, Bearer fleet key). On connect, when the way out switches, and every 10 minutes.
+class Where:
+    EVERY_S = 10 * 60
+
+    def __init__(self):
+        self.key = None
+        self.wake = threading.Event()
+        self.delay = 0
+
+    def soon(self, delay=1):
+        self.delay = delay
+        self.wake.set()
+
+    def report(self):
+        proxied = bool(EGRESS_UPSTREAM) or EGRESS.mode == 'user'
+        body = json.dumps({'name': RELAY_NAME}).encode()
+        headers = {'content-type': 'application/json', 'user-agent': RELAY_UA, 'authorization': 'Bearer ' + self.key}
+        if proxied:
+            # A CONNECT through our own proxy by hand: urllib's ProxyHandler would go direct for a host in no_proxy.
+            import http.client
+            u = urlparse(RELAY)
+            conn = (http.client.HTTPSConnection(EGRESS_LISTEN[0], EGRESS_LISTEN[1], timeout=30, context=_ssl_context())
+                    if u.scheme == 'https' else http.client.HTTPConnection(EGRESS_LISTEN[0], EGRESS_LISTEN[1], timeout=30))
+            conn.set_tunnel(u.hostname, u.port or (443 if u.scheme == 'https' else 80))
+            try:
+                conn.request('POST', '/relay/where', body=body, headers=headers)
+                r = conn.getresponse()
+                if r.status != 200:
+                    raise ConnectionError(f'{r.status}')
+                return json.loads(r.read() or b'{}').get('country')
+            finally:
+                conn.close()
+        req = _Request(RELAY + '/relay/where', data=body, method='POST', headers=headers)
+        with urlopen(req, timeout=30, context=_ssl_context()) as r:
+            return json.loads(r.read() or b'{}').get('country')
+
+    def run(self):
+        while True:
+            self.wake.wait(self.EVERY_S)
+            self.wake.clear()
+            time.sleep(self.delay)
+            if not self.key:
+                continue
+            try:
+                sys.stderr.write(f'bridge: relay: exit country {self.report()}\n')
+            except Exception as e:
+                sys.stderr.write(f'bridge: relay: where: {e!r}\n')
+
+
+WHERE = Where()
+
+
 def egress_main():
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -2118,5 +2177,6 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 if __name__ == '__main__':
     threading.Thread(target=relay_main, daemon=True).start()
+    threading.Thread(target=WHERE.run, daemon=True).start()
     threading.Thread(target=egress_main, daemon=True).start()
     Server(('127.0.0.2', 6083), Handler).serve_forever()
