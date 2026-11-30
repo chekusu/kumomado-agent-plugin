@@ -30,7 +30,7 @@
 # KUMOMADO_SCREEN (default 1280x800), KUMOMADO_CHROME (a Chrome or Chromium binary to use), KUMOMADO_LINK_TOKEN (a
 # one-time token from browser_link_machine: join the person's account without a code).
 set -o pipefail
-VERSION=0.8.5
+VERSION=0.8.6
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RELAY="${KUMOMADO_RELAY:-https://api.kumomado.com}"; RELAY="${RELAY%/}"
 if [ -n "$KUMOMADO_HOME" ]; then STATE="$KUMOMADO_HOME"; elif [ -d /workspace ] && [ -w /workspace ]; then STATE=/workspace/kumomado; else STATE="$HOME/.kumomado"; fi
@@ -211,7 +211,8 @@ start_bridge() {
 # ---------- relay ----------
 relay_state() {   # connected | waiting <code> | starting
   # The bridge logs "bridge: relay: connected" when its socket is up and another "bridge: relay: ..." line when it drops.
-  local last; last=$(grep 'bridge: relay: ' "$STATE/bridge.log" 2>/dev/null | tail -n 1)
+  # Older bridges also logged where they exit ("relay: exit country JP") under that prefix: not a drop.
+  local last; last=$(grep 'bridge: relay: ' "$STATE/bridge.log" 2>/dev/null | grep -v -e 'relay: exit country' -e 'relay: where:' | tail -n 1)
   if [ "$last" = "bridge: relay: connected" ] && bridge_running; then echo connected; return; fi
   [ -s "$STATE/kumomado-enroll" ] && bridge_running && { echo "waiting $(cat "$STATE/kumomado-enroll")"; return; }
   echo starting

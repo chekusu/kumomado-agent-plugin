@@ -2227,9 +2227,9 @@ class Where:
             if not self.key:
                 continue
             try:
-                sys.stderr.write(f'bridge: relay: exit country {self.report()}\n')
+                sys.stderr.write(f'bridge: egress: exit country {self.report()}\n')
             except Exception as e:
-                sys.stderr.write(f'bridge: relay: where: {e!r}\n')
+                sys.stderr.write(f'bridge: egress: where: {e!r}\n')
 
 
 WHERE = Where()
