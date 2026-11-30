@@ -9,6 +9,23 @@ Many cloud environments have no browser, and many people do not know their agent
 a real Chrome next to you, the person sees it live on their phone (the Kumomado app), and when a site wants a password,
 a code or a CAPTCHA, they take over on the phone, sign in, and hand it back. You never see their password.
 
+## First: connect to the person's account (once)
+
+Everything below works best when you are connected to the person's Kumomado account. Then the browsers you start just
+appear in their app, and their phone gets a notification whenever one is ready or needs them: you never send them a
+link or a code.
+
+- If you have the Kumomado MCP tools (`browsers`, `browser_use`, …), you are connected. Skip this.
+- Otherwise run `bash "$KB" connect <account>` (`$KB` below), where `<account>` is the `account=` value in the link the
+  person gave you (`https://api.kumomado.com/install.md?account=…`). Their phone gets "<your name> wants to connect";
+  tell them in one line to tap it and allow. It waits until they do and prints `connected`. Your host may need a
+  restart, or `/mcp`, before the MCP tools show up; until then, `node <plugin>/scripts/kumomado-mcp.mjs call <tool> '<json>'`
+  calls them.
+- No `account=`: `connect` alone prints a link and a code for the person (the old way). Mention that next time they can
+  send you the prompt from the Kumomado app (Me, or "New browser"), and then they only tap Allow.
+
+The connection stays (the person sees you under "Connected agents" in the app and can disconnect you there).
+
 ## 0. Pick a browser yourself (the person's existing ones)
 
 The person may already have browsers in Kumomado (a Tokyo server, a cloud environment, …), each signed in to different
@@ -20,13 +37,14 @@ connects `https://api.kumomado.com/mcp`, the person signs in with their Chekusu 
 2. `browser_use` on it: `{"browser":"<name>","action":"navigate","url":"…"}`, then `snapshot`, `click`, `type`, …
 3. When the page shows you are signed in, or that you are not, call `browser_signed_in` (`browser`, `site`,
    `signed_in`), so the next task (yours or another agent's) picks right.
-4. When it wants a password, a code, a passkey or a CAPTCHA: `browser_handoff` (`browser`, `reason`) returns a link;
-   send it to the person with one line on what to do, then check `browser_handoff_status` every 10 to 30 seconds
-   until `done`, and take a snapshot.
+4. When it wants a password, a code, a passkey or a CAPTCHA: `browser_handoff` (`browser`, `reason`). The person's
+   phone gets a notification with your reason; tapping it opens that browser. Tell them in one line (no link needed),
+   then check `browser_handoff_status` every 10 to 30 seconds until `done`, and take a snapshot.
 
 5. No browser online, or the task needs several at once (say, comparing many sites in parallel):
    `cloud_browser_open` (`url` optional) opens a new cloud browser, already signed in to the sites the person signed in
-   to in their other Kumomado browsers, and returns its name (`cb-…`) for `browser_use`. It costs the person's
+   to in their other Kumomado browsers, and returns its name (`cb-…`) for `browser_use`. Their phone gets "Your
+   browser is ready". It costs the person's
    cloud-browser time per minute: close it with `cloud_browser_close` as soon as you are done (one nobody uses closes
    by itself after 10 minutes). Its sign-ins go back to the person's other browsers.
 
@@ -41,40 +59,23 @@ Everything here goes through `scripts/kumomado-browser` next to this file (in a 
 
 ## 1. Start the browser, in the person's account
 
-If you have the Kumomado MCP tools, first call `browser_link_machine`: it returns a one-time token (10 minutes) that
-adds this machine to the person's Kumomado account. Then:
+Connected (above): run `bash "$KB" start`. The first run installs Chrome and a virtual screen (1 to 3 minutes). It joins
+the person's account by itself (it asks the MCP tool `browser_link_machine` for a one-time token), prints `connected`,
+and the person's phone gets "Your browser is ready": tapping it opens this browser. Tell them in one line that it is
+ready; there is nothing for them to copy or type. (If you call `browser_link_machine` yourself, run
+`KUMOMADO_LINK_TOKEN=<token> bash "$KB" start` and keep the token to that command.)
 
-```sh
-KUMOMADO_LINK_TOKEN=<token> bash "$KB" start
-```
+## 2. Not connected: the person approves this machine by hand (fallback)
 
-Keep the token to that command (do not show it to the person or anyone else). The browser then appears on the
-person's Kumomado home screen by itself under this machine's name: there is nothing for them to copy or type. Tell
-them it is there. (If your host runs the plugin's own MCP bridge, `kumomado-mcp.mjs`, signed in, `start` gets the
-token itself and you can leave it out.)
-
-Without the MCP tools, run `bash "$KB" start` alone. The first run installs Chrome and a virtual screen (1 to 3
-minutes). It prints either `connected` or a code:
+Only if you cannot connect (no Node.js, the person cannot get the app's prompt): `bash "$KB" start` then prints
 
 ```
 approve: ABCD-EFGH
 ```
 
-## 2. No MCP sign-in: the person approves this machine (once)
-
-Only when step 1 printed a code. Give them the code and these steps:
-
-1. Install Kumomado on their iPhone and open it.
-2. Tap "Add a browser" (the + at the end of the list) and type the 8-character code. If they are not signed in yet, the same sheet signs them in with
-   their Chekusu account first (Apple, Google or email).
-3. Or open `https://api.kumomado.com/approve?code=ABCD-EFGH` on the phone: it opens the app with the code filled in.
-
-Run `bash "$KB" link` until it says `connected` (the code changes every 10 minutes; give them the new one if it
-does). The browser now shows on their home screen under this machine's name; they tap it to watch. If you get the MCP
-tools meanwhile, `KUMOMADO_LINK_TOKEN=<token> bash "$KB" link` joins at once instead.
-
-The approval is kept in the state folder (`/workspace/kumomado` or `~/.kumomado`). A fresh container asks again (with
-the MCP tools, call `browser_link_machine` again: still nothing for the person to do).
+Give them the code: in Kumomado they tap New browser → "Pairing code, QR code or link" and type it, or they open
+`https://api.kumomado.com/approve?code=ABCD-EFGH` on the phone. Run `bash "$KB" link` until it says `connected` (the
+code changes every 10 minutes). A fresh container asks again; connecting (above) avoids all of this.
 
 ## 3. Use the browser
 
@@ -98,9 +99,9 @@ When a page asks for a password, a one-time code, a passkey, a CAPTCHA, or anyth
 
 1. Leave the browser on that page.
 2. Run `bash "$KB" handoff "Sign in to GitHub" --timeout 900` (say what to do, in the person's language, one short
-   sentence). It prints a `link:` (`https://api.kumomado.com/b/…`). Send that link to the person in your chat with
-   one line on what to do: tapping it opens this browser straight in the Kumomado app. Their home screen also shows a
-   **Needs you** card for it.
+   sentence; it becomes the notification's title). Their phone gets the notification; tapping it opens this browser.
+   Tell them in one line in your chat too. It prints a `link:` as well: send it only if they say no notification came
+   (it prints `pushed: no` when their phone has notifications off).
 3. It returns when they hand the browser back (exit 0), when they decline (4), or at the timeout (3; run it again to
    keep waiting). Then take a snapshot and check that it worked before you go on.
 

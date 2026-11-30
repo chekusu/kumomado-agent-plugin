@@ -10,7 +10,7 @@
     {
       "name": "kumomado",
       "source": "./plugins/kumomado",
-      "version": "0.8.4",
+      "version": "0.9.0",
       "description": "Your own browsers, already signed in, for any agent: it picks the right one itself, you watch it live on your phone and take over to sign in."
     }
   ]

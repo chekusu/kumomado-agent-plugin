@@ -8,6 +8,10 @@
 #                                      account (a token from the MCP tool browser_link_machine in KUMOMADO_LINK_TOKEN, or
 #                                      the plugin's own sign-in) the browser just appears in their app; otherwise it prints
 #                                      a code the person approves in Kumomado (once per machine)
+#   kumomado-browser connect [ACCOUNT] [--timeout 600]
+#                                      connect this agent to the person's Kumomado account (once): with ACCOUNT (the
+#                                      `account=` of the link the person gave you), their phone gets "connect?" to allow
+#                                      and this waits until they do; without it, it prints a sign-in link for them
 #   kumomado-browser status            Chrome, bridge, relay
 #   kumomado-browser do '<json>'       read or act in the browser: {"action":"snapshot"} | tabs | navigate {url} |
 #                                      click {ref} | type {ref?, text, submit?} | key {key} | scroll {dy} | back | new_tab {url}
@@ -26,7 +30,7 @@
 # KUMOMADO_SCREEN (default 1280x800), KUMOMADO_CHROME (a Chrome or Chromium binary to use), KUMOMADO_LINK_TOKEN (a
 # one-time token from browser_link_machine: join the person's account without a code).
 set -o pipefail
-VERSION=0.7.1
+VERSION=0.8.0
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RELAY="${KUMOMADO_RELAY:-https://api.kumomado.com}"; RELAY="${RELAY%/}"
 if [ -n "$KUMOMADO_HOME" ]; then STATE="$KUMOMADO_HOME"; elif [ -d /workspace ] && [ -w /workspace ]; then STATE=/workspace/kumomado; else STATE="$HOME/.kumomado"; fi
@@ -212,7 +216,7 @@ relay_state() {   # connected | waiting <code> | starting
 # token (browser_link_machine) and this machine trades it for its key: the browser then just shows in their app.
 mcp_bridge() {   # the plugin's own MCP bridge (kumomado-mcp.mjs), when this host signed in with it
   local f
-  for f in "${CLAUDE_PLUGIN_ROOT:+$CLAUDE_PLUGIN_ROOT/scripts/kumomado-mcp.mjs}" "$HERE/../../../scripts/kumomado-mcp.mjs"; do
+  for f in "${CLAUDE_PLUGIN_ROOT:+$CLAUDE_PLUGIN_ROOT/scripts/kumomado-mcp.mjs}" "$HERE/../../../scripts/kumomado-mcp.mjs" "$HERE/kumomado-mcp.mjs"; do
     [ -n "$f" ] && [ -f "$f" ] && { echo "$f"; return 0; }
   done
   return 1
@@ -247,6 +251,44 @@ join_account() {   # join_account [TOKEN]: trade a one-time token for this machi
   # A bridge waiting for an approve code does not look for the key again: restart it so it connects now.
   if bridge_running; then pkill -f -- "bridge.py $STATE"; sleep 1; rm -f "$STATE/kumomado-enroll"; start_bridge; fi
   say "joined the person's Kumomado account"
+}
+
+# ---------- connecting the agent to the person's account (once) ----------
+# The plugin's MCP bridge (kumomado-mcp.mjs) does the OAuth device sign-in and keeps the tokens. With the account id
+# from the person's link, Kumomado pushes the request to their phone: nothing for them to copy or open.
+json_field() { python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(d.get(sys.argv[1]) or "")' "$1" 2>/dev/null; }
+
+connect() {
+  local account="" timeout=600 mjs out code url waited=0
+  while [ $# -gt 0 ]; do
+    case "$1" in --timeout) timeout="$2"; shift 2 ;; *) account="$1"; shift ;; esac
+  done
+  account="${account:-$KUMOMADO_ACCOUNT}"
+  command -v node >/dev/null || die "connect needs Node.js 18+ (or connect the MCP server $RELAY/mcp in your host)"
+  mjs=$(mcp_bridge) || die "no kumomado-mcp.mjs next to this script: install the Kumomado plugin, or download $RELAY/install/kumomado-mcp.mjs next to this script"
+  if timeout 20 node "$mjs" status 2>/dev/null | grep -q '^Connected'; then echo "connected: this agent is signed in to the person's Kumomado"; return 0; fi
+  out=$(timeout 30 node "$mjs" connect 2>/dev/null) || die "could not start the sign-in (is $RELAY allowed by this environment's network policy?)"
+  code=$(json_field code <<<"$out"); url=$(json_field url <<<"$out")
+  if grep -q '"connected":true' <<<"$out"; then echo "connected"; return 0; fi
+  [ -n "$code" ] || die "could not start the sign-in: $out"
+  if [ -n "$account" ]; then
+    curl -sS -m 20 -A "$UA" -X POST -H 'content-type: application/json' \
+      --data-binary "{\"account\":$(json_str "$account"),\"code\":$(json_str "$code")}" "$RELAY/agents/ask" >/dev/null ||
+      say "could not reach $RELAY/agents/ask"
+    echo "asked: the person's phone got a request to connect this agent. Tell them in one line to tap it and allow (no link needed)."
+  else
+    echo "open: $url"
+    echo "code: $code"
+    echo "(No account id: send the person this link and code; they sign in with their Kumomado account. Next time, ask them"
+    echo " for the prompt from the Kumomado app, whose link has account=…, and pass it: then they only tap Allow.)"
+  fi
+  while [ "$waited" -lt "$timeout" ]; do
+    sleep 5; waited=$((waited + 5))
+    out=$(timeout 20 node "$mjs" status 2>/dev/null)
+    grep -q '^Connected' <<<"$out" && { echo "connected: this agent is signed in to the person's Kumomado"; return 0; }
+    grep -q '"state":"\(denied\|expired\|failed\)"' <<<"$out" && die "not connected: $(json_field state <<<"$out")"
+  done
+  echo "still waiting for the person (run connect again to keep waiting)"; return 3
 }
 
 link() {
@@ -447,7 +489,9 @@ print(t[0]["url"] if t else "")' 2>/dev/null)
   id=$(json_get id <<<"$body")
   local open; open=$(json_get open_url <<<"$body")
   echo "asked: the person sees \"$reason\" on \"$NAME\" in Kumomado."
-  [ -n "$open" ] && echo "link:  $open   (send this to the person in your chat: tapping it opens this browser in the Kumomado app)"
+  local pushed; pushed=$(python3 -I -c 'import json,sys; print("yes" if json.load(sys.stdin).get("pushed") else "no")' <<<"$body" 2>/dev/null)
+  echo "pushed: ${pushed:-no}   (yes: their phone got a notification that opens this browser; tell them in one line)"
+  [ -n "$open" ] && echo "link:  $open   (send this only if they got no notification: it opens this browser in the Kumomado app)"
   echo "Waiting up to ${timeout}s for them to hand it back."
   local end=$(( $(date +%s) + timeout )) state
   trap 'relay_call DELETE "/relay/handoff/$id" >/dev/null 2>&1; echo; echo "stopped waiting; the request was withdrawn"; exit 4' INT TERM
@@ -518,6 +562,7 @@ case "${1:-start}" in
   start) start ;;
   install) install_deps && say installed ;;
   link) link ;;
+  connect) shift; connect "$@" ;;
   status) status ;;
   do) agent_do "$2" ;;
   handoff) shift; handoff "$@" ;;
