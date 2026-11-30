@@ -309,6 +309,108 @@ def ws_frame(data, opcode=1, mask=False):
     return head + data
 
 
+# As worker/src/sites.ts: a second-level suffix (co.jp, co.uk) is one label more, and so is a shared host where each
+# subdomain is someone else's site (alice.github.io and bob.github.io are two sites).
+SECOND_LEVEL = {'co', 'com', 'ne', 'or', 'ac', 'go', 'net', 'org', 'gov', 'edu', 'ad', 'gr', 'lg'}
+SHARED_HOSTS = {'github.io', 'gitlab.io', 'vercel.app', 'netlify.app', 'pages.dev', 'workers.dev', 'web.app',
+                'firebaseapp.com', 'herokuapp.com', 'appspot.com', 'blogspot.com', 'azurewebsites.net', 'cloudfront.net',
+                'onrender.com', 'fly.dev', 'glitch.me', 'replit.app', 'repl.co', 'surge.sh', 'neocities.org',
+                'wordpress.com', 'substack.com', 'notion.site', 'myshopify.com', 'ngrok.io', 'ngrok.app',
+                'trycloudflare.com', 'deno.dev', 'railway.app', 'run.app'}
+
+
+def site_of(host):
+    """The registrable part of a host: apple.com for idmsa.apple.com, example.co.uk for www.example.co.uk."""
+    l = [x for x in (host or '').lower().rstrip('.').split('.') if x]
+    if len(l) < 2:
+        return None
+    n = 3 if len(l) >= 3 and len(l[-1]) == 2 and l[-2] in SECOND_LEVEL else 2
+    if '.'.join(l[-n:]) in SHARED_HOSTS:
+        n += 1
+    return '.'.join(l[-min(n, len(l)):])
+
+
+def same_site(url, origin):
+    """An https frame of the same site as the page the key was made for: a sign-in form in its own frame (Apple's)."""
+    o = origin_of(url)
+    if not o or not o.startswith('https://'):
+        return False
+    site = site_of(urlparse(o).hostname)
+    return bool(site) and site == site_of(urlparse(origin).hostname)
+
+
+IN_FRAME = "(() => { const a = document.activeElement; if (!a || (a.tagName !== 'IFRAME' && a.tagName !== 'FRAME')) return false; try { return !a.contentDocument; } catch (_) { return true; } })()"
+
+
+def find_field(page, kind, origin):
+    """FIELD where the sign-in form is: the page, or the same-site frame of another origin that has the person's focus
+    (an isolated world in this process, or its own iframe target). Only a frame they tapped into is filled, never another
+    one on the page; with the focus in one, it goes before the page, so a search box around it is not taken for the
+    username. Typing (xdotool) then goes to whatever has the focus."""
+    expression = FIELD + '(' + json.dumps(kind) + ')'
+    try:
+        cdp = CDPConnection(lambda *a: None)
+    except Exception:
+        return cdp_eval(expression)
+    try:
+        s = cdp.call('Target.attachToTarget', {'targetId': page['id'], 'flatten': True})['sessionId']
+
+        def value(params, session):
+            try:
+                return cdp.call('Runtime.evaluate', {**params, 'returnByValue': True}, session).get('result', {}).get('value')
+            except Exception:
+                return None
+
+        def framed():
+            frames = []
+
+            def walk(n, depth):
+                for c in (n or {}).get('childFrames') or []:
+                    frames.append(c.get('frame') or {})
+                    if depth < 4:
+                        walk(c, depth + 1)
+            try:
+                walk(cdp.call('Page.getFrameTree', {}, s).get('frameTree'), 0)
+            except Exception:
+                pass
+            for f in frames[:20]:
+                if not same_site(f.get('url'), origin) or origin_of(f.get('url')) == origin:
+                    continue
+                try:
+                    ctx = cdp.call('Page.createIsolatedWorld', {'frameId': f.get('id'), 'worldName': 'sandbank-fill'}, s).get('executionContextId')
+                except Exception:
+                    continue
+                if value({'expression': 'document.hasFocus()', 'contextId': ctx}, s) is not True:
+                    continue
+                found = value({'expression': expression, 'contextId': ctx}, s)
+                if found in ('ok', 'skip'):
+                    return found
+            ids = {f.get('id') for f in frames}
+            for t in cdp.call('Target.getTargets').get('targetInfos', [])[:50]:
+                # An out-of-process frame's target id is its frame id: only this page's frames.
+                if t.get('type') != 'iframe' or t.get('targetId') not in ids or not same_site(t.get('url'), origin):
+                    continue
+                try:
+                    fs = cdp.call('Target.attachToTarget', {'targetId': t['targetId'], 'flatten': True})['sessionId']
+                except Exception:
+                    continue
+                if value({'expression': 'document.hasFocus()'}, fs) is not True:
+                    continue
+                found = value({'expression': expression}, fs)
+                if found in ('ok', 'skip'):
+                    return found
+            return None
+
+        if value({'expression': IN_FRAME}, s) is True:
+            return framed() or value({'expression': expression}, s)
+        found = value({'expression': expression}, s)
+        return found if found in ('ok', 'skip') else (framed() or found)
+    except Exception:
+        return None
+    finally:
+        cdp.close()
+
+
 class CDPConnection:
     """One websocket to Chrome's browser endpoint, with flattened sessions. Calls block for their answer; events go to on_event."""
 
@@ -947,7 +1049,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not page or origin_of(page.get('url')) != origin:
                 return self.reply(409, {'error': 'the browser is no longer on the site this was meant for', 'code': 'origin_mismatch'})
             kind = data.get('field') if data.get('field') in ('username', 'password') else None
-            found = cdp_eval(FIELD + '(' + json.dumps(kind) + ')')
+            found = find_field(page, kind, origin)
             if found == 'skip':
                 return self.reply(200, {'ok': True, 'skipped': True})
             if found != 'ok':
