@@ -1810,7 +1810,7 @@ def relay_main():
 # Same rule as Sandbank's own sessions: once traffic went out through the person's device it never silently goes
 # back to the default way; new connections wait up to 60 s for the device, then fail. Turning it off resets that.
 EGRESS_LISTEN = ('127.0.0.1', 6090)
-EGRESS_UPSTREAM = os.environ.get('UPSTREAM', '')   # socks5://127.0.0.1:1055, or empty for direct
+EGRESS_UPSTREAM = os.environ.get('UPSTREAM', '')   # socks5://127.0.0.1:1055, http://<proxy> (agent clouds), or empty for direct
 EGRESS_TOKEN_REFRESH_S = 10 * 60
 EGRESS_PIN_WAIT_S = 60
 
@@ -1970,9 +1970,28 @@ def _socks5(host, port, upstream):
     return s
 
 
+def _http_connect(host, port, upstream):
+    """A tunnel through an HTTP proxy (an agent's cloud environment: Claude Code's or Codex's own proxy)."""
+    u = urlparse(upstream)
+    s = socket.create_connection((u.hostname, u.port or 80), 20)
+    target = f'[{host}]:{port}' if ':' in host else f'{host}:{port}'
+    s.sendall(f'CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n'.encode())
+    head, rest = _read_head(s)
+    status = (head or b'').split(b' ', 2)
+    if len(status) < 2 or status[1] != b'200':
+        s.close()
+        raise ConnectionError(f'proxy refused {host}:{port}: {status[1:2]}')
+    if rest:
+        raise ConnectionError('proxy sent data before the tunnel')
+    s.settimeout(None)
+    return s
+
+
 def _default_upstream(host, port):
     if EGRESS_UPSTREAM.startswith('socks5'):
         return _socks5(host, port, EGRESS_UPSTREAM)
+    if EGRESS_UPSTREAM.startswith('http://'):
+        return _http_connect(host, port, EGRESS_UPSTREAM)
     s = socket.create_connection((host, port), 20)
     s.settimeout(None)
     return s
@@ -2093,7 +2112,8 @@ def egress_client(client):
             path = (u.path or '/') + (('?' + u.query) if u.query else '')
             # One request per connection: Chrome may send the next request on this socket to another host.
             kept = [l for l in lines[1:] if not re.match(r'^(proxy-connection|connection|keep-alive|proxy-authorization):', l, re.I)]
-            first = ('\r\n'.join([f'{method} {path} {lines[0].split(" ")[-1]}'] + kept + ['Connection: close']) + '\r\n\r\n').encode('latin-1') + rest
+            request = lambda t: ('\r\n'.join([f'{method} {t} {lines[0].split(" ")[-1]}'] + kept + ['Connection: close']) + '\r\n\r\n').encode('latin-1') + rest
+            first = request(path)
         client.settimeout(None)
         with EGRESS.lock:
             way = EGRESS.way()
@@ -2127,7 +2147,17 @@ def egress_client(client):
                     ws.sendall(ws_frame(first, 2, mask=True))
                 return _pump_ws(client, ws, buf)
         EGRESS.track(client, 'default')
-        upstream = _default_upstream(host, port)
+        try:
+            upstream = _default_upstream(host, port)
+        except ConnectionError:
+            if method == 'CONNECT' or not EGRESS_UPSTREAM.startswith('http://'):
+                raise
+            # Plain HTTP and an HTTP proxy that tunnels only to TLS ports (Claude's own proxy is the opposite: tunnels
+            # only): send it the ordinary absolute-form request instead.
+            pu = urlparse(EGRESS_UPSTREAM)
+            upstream = socket.create_connection((pu.hostname, pu.port or 80), 20)
+            upstream.settimeout(None)
+            first = request(target)
         if method == 'CONNECT':
             client.sendall(b'HTTP/1.1 200 Connection established\r\n\r\n')
         if first:

@@ -30,7 +30,7 @@
 # KUMOMADO_SCREEN (default 1280x800), KUMOMADO_CHROME (a Chrome or Chromium binary to use), KUMOMADO_LINK_TOKEN (a
 # one-time token from browser_link_machine: join the person's account without a code).
 set -o pipefail
-VERSION=0.8.1
+VERSION=0.8.2
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RELAY="${KUMOMADO_RELAY:-https://api.kumomado.com}"; RELAY="${RELAY%/}"
 if [ -n "$KUMOMADO_HOME" ]; then STATE="$KUMOMADO_HOME"; elif [ -d /workspace ] && [ -w /workspace ]; then STATE=/workspace/kumomado; else STATE="$HOME/.kumomado"; fi
@@ -183,10 +183,10 @@ start_chrome() {
   flags="--user-data-dir=$PROFILE --remote-debugging-address=127.0.0.1 --remote-debugging-port=${CDP#*:}"
   flags="$flags --no-first-run --no-default-browser-check --password-store=basic --window-position=0,0 --window-size=${SCREEN/x/,} --start-maximized"
   [ -z "$RUN_AS" ] && [ "$(id -u)" -eq 0 ] && flags="$flags --no-sandbox"
-  if [ -n "$PROXY" ]; then
-    flags="$flags --proxy-server=${PROXY#*://} --proxy-bypass-list='<-loopback>'"
-    flags="$flags --force-webrtc-ip-handling-policy=disable_non_proxied_udp"
-  fi
+  # Chrome always goes out through the bridge (127.0.0.1:6090): it forwards to the environment's proxy (or straight out
+  # when there is none) and, while the person has "Use my network" on in the app, through their own device instead.
+  flags="$flags --proxy-server=127.0.0.1:6090 --proxy-bypass-list='<-loopback>'"
+  flags="$flags --force-webrtc-ip-handling-policy=disable_non_proxied_udp"
   as_user "DISPLAY=:$DISPLAY_NUM nohup '$chrome' $flags about:blank >'$CHROME_DIR/chrome.log' 2>&1 &"
   local i; for i in $(seq 1 30); do curl -s -m 2 --noproxy '*' "http://$CDP/json/version" >/dev/null && return 0; sleep 1; done
   die "Chrome did not start: see tail $CHROME_DIR/chrome.log"
@@ -198,7 +198,7 @@ start_bridge() {
     (umask 077; printf '%s' "$KUMOMADO_FLEET_KEY" >"$STATE/kumomado-key")
   # The whole subshell lets go of our stdout: `cd && nohup …&` backgrounds a subshell that waits on the bridge, and if it
   # kept our stdout, `kumomado-browser start | tail` (or a host reading the output) would never see it end.
-  (cd "$STATE" && KUMOMADO_RELAY="$RELAY" KUMOMADO_NAME="$NAME" KUMOMADO_KEY_R2="" nohup python3 -I "$HERE/bridge.py" "$STATE" \
+  (cd "$STATE" && KUMOMADO_RELAY="$RELAY" KUMOMADO_NAME="$NAME" KUMOMADO_KEY_R2="" UPSTREAM="$PROXY" nohup python3 -I "$HERE/bridge.py" "$STATE" \
     >>"$STATE/bridge.log" 2>&1 &) </dev/null >/dev/null 2>&1
 }
 
