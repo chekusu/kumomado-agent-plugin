@@ -3,7 +3,7 @@
 # the Kumomado relay (https://api.kumomado.com). The agent drives it; the person watches it live in the Kumomado app
 # and takes over to sign in. Part of the Kumomado agent plugin (chekusu/kumomado worker/agent-plugin).
 #
-#   kumomado-browser [start]           install what is missing, start Chrome + the phone bridge, join the relay
+#   kumomado-browser [start [ACCOUNT] [--title T]] install what is missing, start Chrome + the phone bridge, join the relay
 #   kumomado-browser link              join the person's account, or "connected": with the agent signed in to their Kumomado
 #                                      account (a token from the MCP tool browser_link_machine in KUMOMADO_LINK_TOKEN, or
 #                                      the plugin's own sign-in) the browser just appears in their app; otherwise it prints
@@ -30,7 +30,7 @@
 # KUMOMADO_SCREEN (default 1280x800), KUMOMADO_CHROME (a Chrome or Chromium binary to use), KUMOMADO_LINK_TOKEN (a
 # one-time token from browser_link_machine: join the person's account without a code).
 set -o pipefail
-VERSION=0.8.2
+VERSION=0.8.5
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RELAY="${KUMOMADO_RELAY:-https://api.kumomado.com}"; RELAY="${RELAY%/}"
 if [ -n "$KUMOMADO_HOME" ]; then STATE="$KUMOMADO_HOME"; elif [ -d /workspace ] && [ -w /workspace ]; then STATE=/workspace/kumomado; else STATE="$HOME/.kumomado"; fi
@@ -47,13 +47,19 @@ say() { echo "kumomado-browser: $*"; }
 die() { echo "kumomado-browser: $*" >&2; exit 1; }
 SUDO=""; SUDO_E=""; [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null && { SUDO="sudo -n"; SUDO_E="sudo -n -E"; }
 
+agent_kind() {   # which agent runs here, for its icon in the app: claude, codex, gemini, cursor or agent
+  if [ -n "$KUMOMADO_AGENT" ]; then echo "$KUMOMADO_AGENT"; return; fi
+  if [ -n "$CLAUDECODE$CLAUDE_CODE_REMOTE" ]; then echo claude
+  elif [ -n "$CODEX_HOME$CODEX_SANDBOX$CODEX_PROXY_CERT" ]; then echo codex
+  elif [ -n "$GEMINI_CLI" ]; then echo gemini
+  elif [ -n "$CURSOR_AGENT$CURSOR_TRACE_ID" ]; then echo cursor
+  else echo agent; fi
+}
+
 machine_name() {
   if [ -n "$KUMOMADO_NAME" ]; then echo "$KUMOMADO_NAME"; return; fi
   if [ ! -s "$STATE/name" ]; then
-    local kind=agent
-    [ -n "$CLAUDECODE$CLAUDE_CODE_REMOTE" ] && kind=claude
-    [ -n "$CODEX_HOME$CODEX_SANDBOX$CODEX_PROXY_CERT" ] && kind=codex
-    echo "$kind-$(head -c 64 /dev/urandom | tr -dc a-z0-9 | head -c 8)" >"$STATE/name"
+    echo "$(agent_kind)-$(head -c 64 /dev/urandom | tr -dc a-z0-9 | head -c 8)" >"$STATE/name"
   fi
   cat "$STATE/name"
 }
@@ -198,7 +204,7 @@ start_bridge() {
     (umask 077; printf '%s' "$KUMOMADO_FLEET_KEY" >"$STATE/kumomado-key")
   # The whole subshell lets go of our stdout: `cd && nohup …&` backgrounds a subshell that waits on the bridge, and if it
   # kept our stdout, `kumomado-browser start | tail` (or a host reading the output) would never see it end.
-  (cd "$STATE" && KUMOMADO_RELAY="$RELAY" KUMOMADO_NAME="$NAME" KUMOMADO_KEY_R2="" UPSTREAM="$PROXY" nohup python3 -I "$HERE/bridge.py" "$STATE" \
+  (cd "$STATE" && KUMOMADO_RELAY="$RELAY" KUMOMADO_NAME="$NAME" KUMOMADO_TITLE="$(cat "$STATE/title" 2>/dev/null)" KUMOMADO_AGENT="$(agent_kind)" KUMOMADO_KEY_R2="" UPSTREAM="$PROXY" nohup python3 -I "$HERE/bridge.py" "$STATE" \
     >>"$STATE/bridge.log" 2>&1 &) </dev/null >/dev/null 2>&1
 }
 
@@ -263,7 +269,9 @@ connect() {
   while [ $# -gt 0 ]; do
     case "$1" in --timeout) timeout="$2"; shift 2 ;; *) account="$1"; shift ;; esac
   done
-  account="${account:-$KUMOMADO_ACCOUNT}"
+  account="${account:-${KUMOMADO_ACCOUNT:-$(cat "$STATE/account" 2>/dev/null)}}"
+  # Kept, so a later start connects (and joins) by itself.
+  [ -n "$account" ] && (umask 077; printf '%s' "$account" >"$STATE/account")
   command -v node >/dev/null || die "connect needs Node.js 18+ (or connect the MCP server $RELAY/mcp in your host)"
   mjs=$(mcp_bridge) || die "no kumomado-mcp.mjs next to this script: install the Kumomado plugin, or download $RELAY/install/kumomado-mcp.mjs next to this script"
   if timeout 20 node "$mjs" status 2>/dev/null | grep -q '^Connected'; then echo "connected: this agent is signed in to the person's Kumomado"; return 0; fi
@@ -300,8 +308,10 @@ link() {
     waiting*)
       local code=${s#waiting }
       echo "approve: $code"
-      echo "(If you have the Kumomado MCP tools, skip the code: call browser_link_machine and run"
-      echo " KUMOMADO_LINK_TOKEN=<token> bash \"\$KB\" link; the browser then appears in the person's app by itself.)"
+      echo "(Fallback: this agent is not connected to the person's account. Better: run kumomado-browser connect ACCOUNT"
+      echo " with the account=… from the person's Kumomado prompt (they tap Allow on their phone), then link again; or, with"
+      echo " the Kumomado MCP tools, call browser_link_machine and run KUMOMADO_LINK_TOKEN=<token> bash \"\$KB\" link."
+      echo " Either way the browser then appears in their app by itself, and they get a notification.)"
       echo "The person opens Kumomado on their phone, taps Add a browser (the + at the end of the list) and types $code"
       echo "(or opens $RELAY/approve?code=$code on the phone). The code changes every 10 minutes."
       ;;
@@ -544,9 +554,26 @@ stop() {
 }
 
 start() {
+  local account="" title="${KUMOMADO_TITLE:-}"
+  while [ $# -gt 0 ]; do
+    case "$1" in --title) title="$2"; shift 2 ;; *) account="$1"; shift ;; esac
+  done
+  account="${account:-${KUMOMADO_ACCOUNT:-$(cat "$STATE/account" 2>/dev/null)}}"
+  # What the person sees it called on their home screen and in "your browser is ready": the task, in their language.
+  if [ -n "$title" ]; then
+    (umask 077; printf '%s' "$title" | tr -d '\000-\037' | head -c 240 >"$STATE/title")
+    # A bridge already running was started with the old name: restart it so the new one shows.
+    if bridge_running; then pkill -f -- "bridge.py $STATE"; sleep 1; fi
+  fi
   install_deps
   trust_proxy_ca
   start_desktop
+  # Not connected to the person's account yet, but their account id is known (start ACCOUNT, KUMOMADO_ACCOUNT, or an
+  # earlier connect): connect first (their phone gets "allow?"), so the browser shows in their app with no code.
+  if [ ! -s "$STATE/kumomado-key" ] && [ -z "$KUMOMADO_FLEET_KEY" ] && [ -z "$KUMOMADO_LINK_TOKEN" ] && [ -n "$account" ] \
+     && command -v node >/dev/null && mcp_bridge >/dev/null; then
+    connect "$account" --timeout 300 || say "not connected to the person's account yet: falling back to a code"
+  fi
   # Signed in to the person's account (a link token, or the plugin's own MCP sign-in): join it without a code.
   [ -s "$STATE/kumomado-key" ] || [ -n "$KUMOMADO_FLEET_KEY" ] || join_account || true
   # Approved before (a key from KUMOMADO_FLEET_KEY or an earlier start): start signed in where the person is.
@@ -559,7 +586,7 @@ start() {
 }
 
 case "${1:-start}" in
-  start) start ;;
+  start) shift; start "$@" ;;
   install) install_deps && say installed ;;
   link) link ;;
   connect) shift; connect "$@" ;;

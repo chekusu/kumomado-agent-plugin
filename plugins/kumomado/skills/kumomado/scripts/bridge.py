@@ -1491,6 +1491,9 @@ import ssl
 from urllib.request import Request as _Request
 RELAY = os.environ.get('KUMOMADO_RELAY', '').rstrip('/')
 RELAY_NAME = os.environ.get('KUMOMADO_NAME', '')
+# What the person sees it called (the agent's task, any language); the machine name when the agent gave none.
+RELAY_AGENT = os.environ.get('KUMOMADO_AGENT', '')   # claude, codex, …: the app draws its icon
+RELAY_TITLE = ' '.join(os.environ.get('KUMOMADO_TITLE', '').split())[:80] or RELAY_NAME
 # Cloudflare's browser integrity check answers 403 to Python's default user agent (and to none at all).
 RELAY_UA = 'cloud-browser-bridge/1 (+https://kumomado.com)'
 RELAY_KEY_FILE = os.path.join(STATE, 'kumomado-key')
@@ -1638,10 +1641,10 @@ class RelayClient:
 
     def run(self):
         from urllib.parse import quote
-        url = RELAY.replace('https://', 'wss://').replace('http://', 'ws://') + '/relay/connect?name=' + quote(RELAY_NAME)
+        url = RELAY.replace('https://', 'wss://').replace('http://', 'ws://') + '/relay/connect?name=' + quote(RELAY_NAME) + '&title=' + quote(RELAY_TITLE) + ('&agent=' + quote(RELAY_AGENT) if RELAY_AGENT else '')
         self.sock, buf = ws_connect(url, {'Authorization': 'Bearer ' + self.key})
         sys.stderr.write('bridge: relay: connected\n')
-        self.send({'t': 'hello', 'title': RELAY_NAME})
+        self.send({'t': 'hello', 'title': RELAY_TITLE})
         EGRESS.relay = self
         WHERE.key = self.key
         WHERE.soon()

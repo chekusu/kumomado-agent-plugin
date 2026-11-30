@@ -65,6 +65,13 @@ and the person's phone gets "Your browser is ready": tapping it opens this brows
 ready; there is nothing for them to copy or type. (If you call `browser_link_machine` yourself, run
 `KUMOMADO_LINK_TOKEN=<token> bash "$KB" start` and keep the token to that command.)
 
+Name it for the person: add `--title "<what it is for>"`, a short name for this session's task in the person's
+language (e.g. `--title "visi0 发布 · Apple 开发者"`), not a host name. It is what their home screen and the "ready"
+notification call it; one environment keeps it until you start with another title.
+
+Not connected yet but you have the `account=` value: `bash "$KB" start <account>` connects first (the phone gets the
+"allow?" request, as above), then starts. Never hand the person an `approve:` code when you have their `account=`.
+
 ## 2. Not connected: the person approves this machine by hand (fallback)
 
 Only if you cannot connect (no Node.js, the person cannot get the app's prompt): `bash "$KB" start` then prints
