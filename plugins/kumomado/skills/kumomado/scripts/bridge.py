@@ -587,9 +587,11 @@ class LiveSession:
             threading.Thread(target=self.follow_front, daemon=True).start()
         elif session == self.session and method in ('Page.frameNavigated', 'Page.navigatedWithinDocument', 'Page.loadEventFired',
                                                     'Page.frameStartedLoading', 'Page.frameStoppedLoading'):
-            if method == 'Page.frameStartedLoading':
+            # Only the page's own frame: an ad or a widget frame loading after the page kept the address bar busy.
+            main = params.get('frameId') in (None, self.target)
+            if method == 'Page.frameStartedLoading' and main:
                 self.state['loading'] = True
-            if method in ('Page.loadEventFired', 'Page.frameStoppedLoading'):
+            if method == 'Page.loadEventFired' or (method == 'Page.frameStoppedLoading' and main):
                 self.state['loading'] = False
             threading.Thread(target=self.push_state, daemon=True).start()
         elif session == self.session and method == 'Page.windowOpen':
