@@ -206,8 +206,21 @@ def open_fill(kid, ciphertext):
 #   bridge -> page  {"t":"frame","data":<jpeg base64>,"w","h"}  {"t":"page",...}  {"t":"focus",...}  {"t":"answer","id","value"}
 #                   {"t":"hit","kind":"link|control"} (a tap ended on something that reacts: the phone gives a haptic)
 #   hello also carries "lang" (the phone's language): new tabs open kumomado.com/<lang>/start/.
-IPHONE_UA = ('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) '
-             'Version/18.0 Mobile/15E148 Safari/604.1')
+def phone_user_agent(product):
+    """What the page is told it runs in: Chrome on an Android phone, at this Chrome's own version. It used to say iPhone
+    Safari, which a Chrome on Linux can't back up (navigator.userAgentData, V8, Chrome-only APIs still say Chrome), and
+    bot checks such as Cloudflare Turnstile fail that mix outright (Twilio's sign-in: error 600010). Same as the
+    worker's phoneUserAgent (src/cloud-live.ts)."""
+    m = re.search(r'(?:Headless)?Chrome/(\d+)\.(\d+\.\d+\.\d+)', product or '')
+    major = m.group(1) if m else '131'
+    version = f'{m.group(1)}.{m.group(2)}' if m else f'{major}.0.0.0'
+    brands = lambda v: [{'brand': 'Google Chrome', 'version': v}, {'brand': 'Chromium', 'version': v},
+                        {'brand': 'Not_A Brand', 'version': '24.0.0.0' if '.' in v else '24'}]
+    return {'userAgent': f'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Mobile Safari/537.36',
+            'platform': 'Linux armv81',
+            'userAgentMetadata': {'brands': brands(major), 'fullVersionList': brands(version), 'fullVersion': version,
+                                  'platform': 'Android', 'platformVersion': '14.0.0', 'architecture': '', 'model': 'Pixel 8',
+                                  'mobile': True, 'bitness': '', 'wow64': False}}
 FOCUS = "(() => { let e = document.activeElement; for (let i = 0; i < 8 && e; i++) { if (e.shadowRoot && e.shadowRoot.activeElement) { e = e.shadowRoot.activeElement; continue; } if (e.tagName === 'IFRAME' || e.tagName === 'FRAME') { let d = null; try { d = e.contentDocument; } catch (_) { d = null; } if (d && d.activeElement && d.activeElement !== d.body) { e = d.activeElement; continue; } } break; } const ok = (() => { let e = document.activeElement; for (let i = 0; i < 8 && e; i++) { if (e.shadowRoot && e.shadowRoot.activeElement) { e = e.shadowRoot.activeElement; continue; } if (e.tagName === 'IFRAME' || e.tagName === 'FRAME') { let d = null; try { d = e.contentDocument; } catch (_) { d = null; } if (d && d.activeElement && d.activeElement !== d.body) { e = d.activeElement; continue; } } break; } if (!e) return false; if (e.isContentEditable) return true; if (e.tagName === 'TEXTAREA') return !e.readOnly && !e.disabled; if (e.tagName !== 'INPUT') return false; const t = (e.type || 'text').toLowerCase(); return !e.readOnly && !e.disabled && !['button','checkbox','color','file','hidden','image','radio','range','reset','submit'].includes(t); })(); if (!ok) return {editable: false}; const t = e.isContentEditable || e.tagName === 'TEXTAREA' ? 'text' : (e.type || 'text').toLowerCase(); return {editable: true, input: ['email','url','number','tel','search','password'].includes(t) ? t : 'text', autocomplete: (e.getAttribute('autocomplete') || '').slice(0, 64) || null, enter: e.getAttribute('enterkeyhint') || null}; })()"
 # What is under a finger at (X, Y): 'link', 'control' (anything else that reacts to a tap) or null. The page turns a
 # tap on one into a haptic on the phone ({"t":"hit"}), since the frame showing what the tap did comes a moment later.
@@ -531,6 +544,7 @@ class LiveSession:
         self.cdp = None
         self.target = self.session = None
         self.size = None
+        self.ua = None               # Network.setUserAgentOverride params (phone_user_agent), made once
         self.frame_waiting = None   # the newest frame not sent yet (the page acks each one it draws)
         self.page_busy = False
         self.alive = True
@@ -617,7 +631,10 @@ class LiveSession:
                                                      'screenWidth': w, 'screenHeight': h})
         call('Emulation.setTouchEmulationEnabled', {'enabled': True, 'maxTouchPoints': 5})
         call('Emulation.setEmitTouchEventsForMouse', {'enabled': False})
-        call('Network.setUserAgentOverride', {'userAgent': IPHONE_UA, 'platform': 'iPhone'})
+        if self.ua is None:
+            try: self.ua = phone_user_agent(self.cdp.call('Browser.getVersion').get('product'))
+            except Exception: self.ua = phone_user_agent(None)
+        call('Network.setUserAgentOverride', self.ua)
         try:
             call('Runtime.enable')
             call('Runtime.addBinding', {'name': '__sbAgent', 'executionContextName': 'sbshared'})
