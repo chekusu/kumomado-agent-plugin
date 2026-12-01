@@ -133,7 +133,7 @@ EDITABLE = "(() => { let e = document.activeElement; for (let i = 0; i < 8 && e;
 
 # Finds the field for a value (FIELD(kind) -> 'ok' | 'skip' | 'none'): the focused one when it fits, else the first
 # visible one that does, which it focuses. A username with the focus on a password and no empty username field is 'skip'.
-FIELD = "((kind) => { let e = document.activeElement; for (let i = 0; i < 8 && e; i++) { if (e.shadowRoot && e.shadowRoot.activeElement) { e = e.shadowRoot.activeElement; continue; } if (e.tagName === 'IFRAME' || e.tagName === 'FRAME') { let d = null; try { d = e.contentDocument; } catch (_) { d = null; } if (d && d.activeElement && d.activeElement !== d.body) { e = d.activeElement; continue; } } break; } const docs = [document]; for (let i = 0; i < docs.length && i < 8; i++) for (const f of docs[i].querySelectorAll('iframe,frame')) { try { if (f.contentDocument) docs.push(f.contentDocument); } catch (_) {} } const shown = (x) => { const r = x.getBoundingClientRect(); return r.width > 0 && r.height > 0 && !x.disabled && !x.readOnly && getComputedStyle(x).visibility !== 'hidden'; }; const pw = (x) => !!x && x.tagName === 'INPUT' && (x.type || '').toLowerCase() === 'password'; const textual = (x) => !!x && x.tagName === 'INPUT' && ['text','email','tel',''].includes((x.getAttribute('type') || '').toLowerCase()); const all = (q) => docs.flatMap((d) => Array.from(d.querySelectorAll(q))).filter(shown); const take = (x) => { if (!x) return 'none'; x.focus(); return 'ok'; }; const editable = (() => { let e = document.activeElement; for (let i = 0; i < 8 && e; i++) { if (e.shadowRoot && e.shadowRoot.activeElement) { e = e.shadowRoot.activeElement; continue; } if (e.tagName === 'IFRAME' || e.tagName === 'FRAME') { let d = null; try { d = e.contentDocument; } catch (_) { d = null; } if (d && d.activeElement && d.activeElement !== d.body) { e = d.activeElement; continue; } } break; } if (!e) return false; if (e.isContentEditable) return true; if (e.tagName === 'TEXTAREA') return !e.readOnly && !e.disabled; if (e.tagName !== 'INPUT') return false; const t = (e.type || 'text').toLowerCase(); return !e.readOnly && !e.disabled && !['button','checkbox','color','file','hidden','image','radio','range','reset','submit'].includes(t); })(); if (kind === 'password') { if (pw(e)) return 'ok'; return take(all('input[type=password]')[0]); } if (kind === 'username') { if (editable && !pw(e)) return 'ok'; const inputs = all('input').filter(textual); const named = inputs.find((x) => /user|mail|login|account|phone|id/i.test((x.getAttribute('autocomplete') || '') + ' ' + x.name + ' ' + x.id)); const field = named || inputs[0]; if (pw(e) && (!field || field.value)) return 'skip'; return take(field); } return editable ? 'ok' : 'none'; })"
+FIELD = "((kind) => { let e = document.activeElement; for (let i = 0; i < 8 && e; i++) { if (e.shadowRoot && e.shadowRoot.activeElement) { e = e.shadowRoot.activeElement; continue; } if (e.tagName === 'IFRAME' || e.tagName === 'FRAME') { let d = null; try { d = e.contentDocument; } catch (_) { d = null; } if (d && d.activeElement && d.activeElement !== d.body) { e = d.activeElement; continue; } } break; } const docs = [document]; for (let i = 0; i < docs.length && i < 8; i++) for (const f of docs[i].querySelectorAll('iframe,frame')) { try { if (f.contentDocument) docs.push(f.contentDocument); } catch (_) {} } const shown = (x) => { const r = x.getBoundingClientRect(); return r.width > 0 && r.height > 0 && !x.disabled && !x.readOnly && getComputedStyle(x).visibility !== 'hidden'; }; const pw = (x) => !!x && x.tagName === 'INPUT' && ((x.type || '').toLowerCase() === 'password' || /password/i.test(x.getAttribute('autocomplete') || '') || (['text',''].includes((x.getAttribute('type') || '').toLowerCase()) && /passw|pwd/i.test((x.name || '') + ' ' + (x.id || '')))); const textual = (x) => !!x && x.tagName === 'INPUT' && ['text','email','tel',''].includes((x.getAttribute('type') || '').toLowerCase()); const all = (q) => docs.flatMap((d) => Array.from(d.querySelectorAll(q))).filter(shown); const take = (x) => { if (!x) return 'none'; x.focus(); return 'ok'; }; const editable = (() => { let e = document.activeElement; for (let i = 0; i < 8 && e; i++) { if (e.shadowRoot && e.shadowRoot.activeElement) { e = e.shadowRoot.activeElement; continue; } if (e.tagName === 'IFRAME' || e.tagName === 'FRAME') { let d = null; try { d = e.contentDocument; } catch (_) { d = null; } if (d && d.activeElement && d.activeElement !== d.body) { e = d.activeElement; continue; } } break; } if (!e) return false; if (e.isContentEditable) return true; if (e.tagName === 'TEXTAREA') return !e.readOnly && !e.disabled; if (e.tagName !== 'INPUT') return false; const t = (e.type || 'text').toLowerCase(); return !e.readOnly && !e.disabled && !['button','checkbox','color','file','hidden','image','radio','range','reset','submit'].includes(t); })(); if (kind === 'password') { if (pw(e)) return 'ok'; return take(all('input').filter(pw)[0]); } if (kind === 'username') { if (editable && !pw(e)) return 'ok'; const inputs = all('input').filter((x) => textual(x) && !pw(x)); const named = inputs.find((x) => /user|mail|login|account|phone|id/i.test((x.getAttribute('autocomplete') || '') + ' ' + x.name + ' ' + x.id)); const field = named || inputs[0]; if (pw(e) && (!field || field.value)) return 'skip'; return take(field); } return editable ? 'ok' : 'none'; })"
 
 def screen_mode():
     try:
@@ -221,7 +221,7 @@ def phone_user_agent(product):
             'userAgentMetadata': {'brands': brands(major), 'fullVersionList': brands(version), 'fullVersion': version,
                                   'platform': 'Android', 'platformVersion': '14.0.0', 'architecture': '', 'model': 'Pixel 8',
                                   'mobile': True, 'bitness': '', 'wow64': False}}
-FOCUS = "(() => { let e = document.activeElement; for (let i = 0; i < 8 && e; i++) { if (e.shadowRoot && e.shadowRoot.activeElement) { e = e.shadowRoot.activeElement; continue; } if (e.tagName === 'IFRAME' || e.tagName === 'FRAME') { let d = null; try { d = e.contentDocument; } catch (_) { d = null; } if (d && d.activeElement && d.activeElement !== d.body) { e = d.activeElement; continue; } } break; } const ok = (() => { let e = document.activeElement; for (let i = 0; i < 8 && e; i++) { if (e.shadowRoot && e.shadowRoot.activeElement) { e = e.shadowRoot.activeElement; continue; } if (e.tagName === 'IFRAME' || e.tagName === 'FRAME') { let d = null; try { d = e.contentDocument; } catch (_) { d = null; } if (d && d.activeElement && d.activeElement !== d.body) { e = d.activeElement; continue; } } break; } if (!e) return false; if (e.isContentEditable) return true; if (e.tagName === 'TEXTAREA') return !e.readOnly && !e.disabled; if (e.tagName !== 'INPUT') return false; const t = (e.type || 'text').toLowerCase(); return !e.readOnly && !e.disabled && !['button','checkbox','color','file','hidden','image','radio','range','reset','submit'].includes(t); })(); if (!ok) return {editable: false}; const t = e.isContentEditable || e.tagName === 'TEXTAREA' ? 'text' : (e.type || 'text').toLowerCase(); return {editable: true, input: ['email','url','number','tel','search','password'].includes(t) ? t : 'text', autocomplete: (e.getAttribute('autocomplete') || '').slice(0, 64) || null, enter: e.getAttribute('enterkeyhint') || null}; })()"
+FOCUS = "(() => { let e = document.activeElement; for (let i = 0; i < 8 && e; i++) { if (e.shadowRoot && e.shadowRoot.activeElement) { e = e.shadowRoot.activeElement; continue; } if (e.tagName === 'IFRAME' || e.tagName === 'FRAME') { let d = null; try { d = e.contentDocument; } catch (_) { d = null; } if (d && d.activeElement && d.activeElement !== d.body) { e = d.activeElement; continue; } } break; } const ok = (() => { let e = document.activeElement; for (let i = 0; i < 8 && e; i++) { if (e.shadowRoot && e.shadowRoot.activeElement) { e = e.shadowRoot.activeElement; continue; } if (e.tagName === 'IFRAME' || e.tagName === 'FRAME') { let d = null; try { d = e.contentDocument; } catch (_) { d = null; } if (d && d.activeElement && d.activeElement !== d.body) { e = d.activeElement; continue; } } break; } if (!e) return false; if (e.isContentEditable) return true; if (e.tagName === 'TEXTAREA') return !e.readOnly && !e.disabled; if (e.tagName !== 'INPUT') return false; const t = (e.type || 'text').toLowerCase(); return !e.readOnly && !e.disabled && !['button','checkbox','color','file','hidden','image','radio','range','reset','submit'].includes(t); })(); if (!ok) return {editable: false}; const t = e.isContentEditable || e.tagName === 'TEXTAREA' ? 'text' : (e.type || 'text').toLowerCase(); let bottom = null; try { bottom = e.getBoundingClientRect().bottom; let w = e.ownerDocument.defaultView; for (let i = 0; i < 8 && w && w.frameElement; i++) { bottom += w.frameElement.getBoundingClientRect().top; w = w.parent; } bottom = Math.round(bottom); } catch (_) { bottom = null; } return {editable: true, input: ['email','url','number','tel','search','password'].includes(t) ? t : 'text', autocomplete: (e.getAttribute('autocomplete') || '').slice(0, 64) || null, enter: e.getAttribute('enterkeyhint') || null, bottom}; })()"
 # What is under a finger at (X, Y): 'link', 'control' (anything else that reacts to a tap) or null. The page turns a
 # tap on one into a haptic on the phone ({"t":"hit"}), since the frame showing what the tap did comes a moment later.
 HIT = ("((X, Y) => { let e = document.elementFromPoint(X, Y);"
@@ -1131,7 +1131,7 @@ PAGE = r'''<!doctype html>
 <style>
 html,body{margin:0;height:100%;background:#000;color:#eee;font:15px/1.4 system-ui,-apple-system,sans-serif;overflow:hidden;overscroll-behavior:none}
 body{display:flex;flex-direction:column}
-#screen{flex:1;min-height:0;position:relative;background:#000;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+#screen{flex:1;min-height:0;position:relative;overflow:hidden;background:#000;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
 #notice{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#000b;color:#fff;font-size:16px;z-index:2;text-align:center;padding:24px}
 #notice[hidden]{display:none}
 </style></head>
@@ -1332,8 +1332,33 @@ const liveAsk = (m) => new Promise((resolve) => {
   const id = ++askNo; m.ask = id;
   asks.set(id, resolve); setTimeout(() => { if (asks.delete(id)) resolve(null); }, 8000); liveSend(m);
 });
-const hello = () => liveSend({ t: "hello", w: Math.round(screen.clientWidth), h: Math.round(screen.clientHeight), dpr: Math.min(window.devicePixelRatio || 2, 3), lang: (navigator.language || "").slice(0, 35) });
-new ResizeObserver(() => { if (!liveOn) return; clearTimeout(resizeTimer); resizeTimer = setTimeout(hello, 250); }).observe(screen);
+// The keyboard covers the page, as on the phone's own browser: the app's view gets shorter while it is up, but the
+// remote page keeps its size (no new layout, no redraw). Only the picture moves up, and only as far as the field that has
+// focus needs to stay above the keyboard. Any other change of size (a turn, a new window size) resizes the remote page.
+let sized = null, lift = 0, fieldBottom = null, typing = false;
+const hello = () => {
+  sized = { w: Math.round(screen.clientWidth), h: Math.round(screen.clientHeight) };
+  liveSend({ t: "hello", w: sized.w, h: sized.h, dpr: Math.min(window.devicePixelRatio || 2, 3), lang: (navigator.language || "").slice(0, 35) });
+  setLift();
+};
+// Only while a field has focus (the keyboard is up for it) and by a keyboard's height: a window made shorter by hand
+// still resizes the remote page.
+const covered = () => {
+  if (!sized || Math.round(screen.clientWidth) !== sized.w) return false;
+  const h = Math.round(screen.clientHeight);
+  return h === sized.h || (typing && h < sized.h - 120);
+};
+const setLift = () => {
+  const shown = screen.clientHeight;
+  lift = covered() && fieldBottom != null ? Math.max(0, Math.min(fieldBottom + 24 - shown, sized.h - shown)) : 0;
+  img.style.transform = lift ? `translateY(${-lift}px)` : "";
+};
+new ResizeObserver(() => {
+  if (!liveOn) return;
+  clearTimeout(resizeTimer);
+  if (covered()) { setLift(); return; }
+  resizeTimer = setTimeout(hello, 250);
+}).observe(screen);
 function startLive() {
   if (ended) return;
   liveOn = true;
@@ -1352,6 +1377,7 @@ function startLive() {
       delete m.t; livePage = m; host = m.host; tell();
       if (held) { if (m.loading) hold(held, 3000); else release(); }   // a blank page that finished loading is really blank
     } else if (m.t === "focus") {
+      typing = !!m.editable; fieldBottom = typing && typeof m.bottom === "number" ? m.bottom : null; setLift();
       tellApp(m.editable ? { type: "keyboard", show: true, input: m.input || "text", ...(m.autocomplete ? { autocomplete: m.autocomplete } : {}), ...(m.enter ? { enter: m.enter } : {}) } : { type: "keyboard", show: false });
     } else if (m.t === "answer") {
       const r = asks.get(m.id); if (r) { asks.delete(m.id); r(m.value); }
@@ -1406,7 +1432,7 @@ function stopLive() {
 
 // Touches go to the page as they are; moves are sent once per animation frame.
 let movePending = null, moveScheduled = false, pressTimer2 = 0, pressAt = null, longPress = false;
-const points = (e) => { const r = screen.getBoundingClientRect(); return [...e.touches].slice(0, 5).map((t) => ({ x: t.clientX - r.left, y: t.clientY - r.top, id: t.identifier })); };
+const points = (e) => { const r = screen.getBoundingClientRect(); return [...e.touches].slice(0, 5).map((t) => ({ x: t.clientX - r.left, y: t.clientY - r.top + lift, id: t.identifier })); };
 const flushMove = () => { moveScheduled = false; if (movePending) { liveSend({ t: "touch", type: "touchMove", points: movePending }); movePending = null; } };
 const liveOpts = { capture: true, passive: false };
 screen.addEventListener("touchstart", (e) => {
@@ -1416,7 +1442,7 @@ screen.addEventListener("touchstart", (e) => {
   clearTimeout(pressTimer2); longPress = false;
   if (e.touches.length === 1 && app.editMenu) {
     const t = e.touches[0], r = screen.getBoundingClientRect();
-    pressAt = { x: t.clientX, y: t.clientY, at: { x: t.clientX - r.left, y: t.clientY - r.top }, page: { x: t.pageX, y: t.pageY } };
+    pressAt = { x: t.clientX, y: t.clientY, at: { x: t.clientX - r.left, y: t.clientY - r.top + lift }, page: { x: t.pageX, y: t.pageY } };
     // A finger held still is a long press, as on the phone: the device's touch ends there and the bridge selects what is
     // under it (a word, or all of a user-select: all element; a field takes the caret), then the edit menu opens.
     pressTimer2 = setTimeout(() => {
@@ -1452,8 +1478,8 @@ screen.addEventListener("touchend", liveEnd, liveOpts);
 screen.addEventListener("touchcancel", liveEnd, liveOpts);
 // A mouse (a desktop app, or a test) drives it as one finger.
 let mouseDown = false;
-screen.addEventListener("mousedown", (e) => { if (!liveOn || e.button) return; mouseDown = true; e.preventDefault(); const r = screen.getBoundingClientRect(); liveSend({ t: "touch", type: "touchStart", points: [{ x: e.clientX - r.left, y: e.clientY - r.top, id: 0 }] }); }, true);
-window.addEventListener("mousemove", (e) => { if (!liveOn || !mouseDown) return; const r = screen.getBoundingClientRect(); movePending = [{ x: e.clientX - r.left, y: e.clientY - r.top, id: 0 }]; if (!moveScheduled) { moveScheduled = true; requestAnimationFrame(flushMove); } }, true);
+screen.addEventListener("mousedown", (e) => { if (!liveOn || e.button) return; mouseDown = true; e.preventDefault(); const r = screen.getBoundingClientRect(); liveSend({ t: "touch", type: "touchStart", points: [{ x: e.clientX - r.left, y: e.clientY - r.top + lift, id: 0 }] }); }, true);
+window.addEventListener("mousemove", (e) => { if (!liveOn || !mouseDown) return; const r = screen.getBoundingClientRect(); movePending = [{ x: e.clientX - r.left, y: e.clientY - r.top + lift, id: 0 }]; if (!moveScheduled) { moveScheduled = true; requestAnimationFrame(flushMove); } }, true);
 window.addEventListener("mouseup", () => { if (!liveOn || !mouseDown) return; mouseDown = false; flushMove(); liveSend({ t: "touch", type: "touchEnd", points: [] }); }, true);
 
 const nav = (op, extra) => liveOn ? liveAsk({ t: "nav", op, ...(extra || {}) }).then((v) => v === true) : Promise.resolve(false);
