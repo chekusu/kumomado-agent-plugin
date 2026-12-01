@@ -554,6 +554,7 @@ class LiveSession:
         self.agent_tabs = {}         # tabs the assistant changed lately: target id -> time
         self.lang = None             # the phone's language (hello): the start page's
         self.tap = None              # the finger down now: {'x', 'y', 'at', 'kind'} until it moves away or lifts
+        self.children = set()        # sessions of the front tab's other-site frames and workers (emulate_child)
 
     # ---- to the page ----
     def send(self, obj):
@@ -588,6 +589,13 @@ class LiveSession:
                     self.send({'t': 'agent', 'action': a['a'], 'x': int(a.get('x', 0)), 'y': int(a.get('y', 0)), 'tab': self.target})
             except (ValueError, TypeError, OSError):
                 pass
+        elif method == 'Target.attachedToTarget' and session and (session == self.session or session in self.children):
+            # A frame from another site (a CAPTCHA such as Cloudflare Turnstile) or a worker of the page: it runs in its
+            # own process, where the page's overrides don't reach. Left alone it says "Linux desktop, no touch" while the
+            # page says "Android phone", and bot checks fail on that mix (Twilio's sign-in: 600010, no checkbox).
+            threading.Thread(target=self.emulate_child, args=(params,), daemon=True).start()
+        elif method == 'Target.detachedFromTarget' and params.get('sessionId') in self.children:
+            self.children.discard(params.get('sessionId'))
         elif method in ('Target.targetCreated', 'Target.targetInfoChanged', 'Target.targetDestroyed'):
             # The person only works in the tab in front: another tab that loads or changes is the assistant's.
             tid = (params.get('targetInfo') or {}).get('targetId') or params.get('targetId')
@@ -635,6 +643,9 @@ class LiveSession:
             try: self.ua = phone_user_agent(self.cdp.call('Browser.getVersion').get('product'))
             except Exception: self.ua = phone_user_agent(None)
         call('Network.setUserAgentOverride', self.ua)
+        self.children = set()
+        try: call('Target.setAutoAttach', {'autoAttach': True, 'waitForDebuggerOnStart': True, 'flatten': True})
+        except Exception as e: sys.stderr.write(f'bridge: live children: {e!r}\n')
         try:
             call('Runtime.enable')
             call('Runtime.addBinding', {'name': '__sbAgent', 'executionContextName': 'sbshared'})
@@ -646,6 +657,27 @@ class LiveSession:
         call('Page.startScreencast', {'format': 'jpeg', 'quality': SCREENCAST_QUALITY, 'maxWidth': int(w * dpr), 'maxHeight': int(h * dpr), 'everyNthFrame': 1})
         self.state['loading'] = False
         self.push_state()
+
+    def emulate_child(self, params):
+        """The same phone for an other-site frame or a worker as for the page: user agent, touch and screen, before it
+        runs (it waits for us). No Runtime.enable here: bot checks look for it."""
+        child, kind = params.get('sessionId'), (params.get('targetInfo') or {}).get('type')
+        self.children.add(child)
+        call = lambda m, p=None: self.cdp.call(m, p, child, timeout=5)
+        try:
+            if self.ua:
+                try: call('Network.setUserAgentOverride', self.ua)
+                except Exception: call('Emulation.setUserAgentOverride', self.ua)
+            if kind == 'iframe':
+                call('Emulation.setTouchEmulationEnabled', {'enabled': True, 'maxTouchPoints': 5})
+            if kind in ('iframe', 'worker'):   # their own frames and workers too
+                call('Target.setAutoAttach', {'autoAttach': True, 'waitForDebuggerOnStart': True, 'flatten': True})
+        except Exception as e:
+            sys.stderr.write(f'bridge: live child {kind}: {e!r}\n')
+        finally:
+            if params.get('waitingForDebugger'):
+                try: self.cdp.call('Runtime.runIfWaitingForDebugger', None, child, wait=False)
+                except Exception: pass
 
     def follow_front(self, delay=0.3):
         time.sleep(delay)
