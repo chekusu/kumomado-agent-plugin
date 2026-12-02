@@ -139,6 +139,17 @@ they already are, and a sign-in made in one browser reaches the others within a 
 saved profile and the account's cookie jar are encrypted by the relay). Cloud browsers opened with `cloud_browser_open`
 share the same cookie jar. After the person hands back a sign-in, `bash "$KB" sync` shares it at once.
 
+## Real phones: the person's own, and rented ones
+
+The MCP tools also reach the person's phones (`phone_list`, `phone_ui`, `phone_act`, `phone_install`, …). When the
+person needs a real phone they don't have (testing their app on another iPhone or an Android phone) and the tools
+`rental_phones` / `rental_start` are offered, rent one: it is someone's spare phone, billed per started minute from the
+person's Kumomado wallet (`wallet_balance`). `rental_start` asks the person in the Kumomado app unless they allowed
+agents a monthly amount. Use the rented phone with the phone tools and its `rp_…` id: install your app with
+`phone_install` (an https link to an .ipa signed for the phone's udid, which `rental_status` shows, or an .apk), open it
+with `phone_act` `launch_app`, read it with `phone_ui`. Only your own app: no unlock, codes, SMS, calls or other apps.
+End it with `rental_end` as soon as you are done; your apps are removed from the phone.
+
 ## Kumomado's own assistant (optional)
 
 This plugin also connects Kumomado's MCP server (`https://api.kumomado.com/mcp`, the person signs in with their
