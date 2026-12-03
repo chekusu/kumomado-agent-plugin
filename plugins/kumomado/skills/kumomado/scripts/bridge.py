@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 # cloud-browser bridge: the Sandbank takeover protocol (sandbank-agent spec/client-protocol.md sections 2-2.4) for the
 # cloud browser, so a phone app (Kumomado, or any Sandbank Agent product) drives it with touch, copy and paste, and fills
-# sign-ins. Single source: chekusu/accounts cloud-env/browser/bridge.py; cloud-browser fetches it by its sha256.
+# sign-ins. Two copies, kept byte for byte the same: chekusu/kumomado worker/agent-plugin/skills/kumomado/scripts/bridge.py
+# (the plugin, and the takeover page Steel cloud browsers show) and chekusu/accounts cloud-env/browser/bridge.py (Chekusu's
+# cloud-browser, pinned by its sha256). Change one, copy it to the other in the same day: a fix in only one (frames, the
+# keyboard) came back as a bug in the other.
 #
 # It listens on 127.0.0.2:6083 behind vnc-gate, which only lets in the devices in CLOUD_BROWSER_VNC_DEVICES, so the
 # device is the credential (no token in the link). Everything is under /takeover/:
@@ -16,7 +19,7 @@
 # It is also Chrome's proxy on 127.0.0.1:6090, for "use my network" (EgressState below): the person's own device as
 # the browser's way online, switched at once from their app.
 # Secrets never go on a command line: plaintext only moves through pipes.
-import base64, hashlib, http.server, json, os, re, secrets, socket, socketserver, struct, subprocess, sys, threading, time
+import base64, hashlib, http.server, json, os, re, secrets, shutil, socket, socketserver, struct, subprocess, sys, threading, time
 from urllib.parse import urlparse
 from urllib.request import urlopen
 
@@ -1712,11 +1715,33 @@ def relay_post(path, body):
         raise
 
 
+def _grant_s3(data=None):
+    """The same object through this environment's grant (cloud-keys s3: the grant's credentials for this bucket only), so
+    an environment without a Cloudflare token of its own keeps its fleet key too. None when there is no such grant."""
+    if not shutil.which('cloud-keys') or '/r2/buckets/' not in RELAY_KEY_R2:
+        return None
+    bucket, _, rest = RELAY_KEY_R2.split('/r2/buckets/', 1)[1].partition('/objects/')
+    try:
+        if subprocess.run(['cloud-keys', 'value', 'r2'], capture_output=True, timeout=150).returncode != 0:
+            return None
+        args = ['cloud-keys', 's3', 'PUT' if data else 'GET', bucket + '/' + rest, '-f']
+        out = subprocess.run(args + (['--data-binary', '@-'] if data else []), input=data, capture_output=True, timeout=60)
+        if out.returncode != 0:
+            return None
+        return out.stdout.decode().strip() if not data else 'ok'
+    except Exception:
+        return None
+
+
 def relay_key_r2(data=None):
     """The fleet key kept next to the browser profile in R2 (read, or written when data is given), so the person approves
-    once and later containers connect by themselves. Cloudflare API; in Claude environments the proxy adds the token."""
+    once and later containers connect by themselves. Through the grant when there is one, else the Cloudflare API (in
+    Claude environments the proxy adds the token)."""
     if not RELAY_KEY_R2 or not RELAY_KEY_R2[0].isalnum():
         return None
+    via_grant = _grant_s3(data)
+    if via_grant is not None:
+        return via_grant
     req = _Request('https://api.cloudflare.com/client/v4/accounts/' + RELAY_KEY_R2, data=data, method='PUT' if data else 'GET',
                    headers={'Authorization': 'Bearer ' + os.environ.get('CLOUDFLARE_API_TOKEN', 'proxy-injected'),
                             **({'Content-Type': 'application/octet-stream'} if data else {})})
