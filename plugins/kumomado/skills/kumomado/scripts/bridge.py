@@ -253,6 +253,18 @@ def blank(url):
     return not url or url in ('about:blank', 'chrome://newtab/', 'chrome://new-tab-page/')
 
 
+# Sign-in pages that refuse a browser whose story doesn't hold together. Google's says "Couldn't sign you in: this browser
+# or app may not be secure" to the phone disguise (a Linux Chrome saying Android, its frames and workers taken over to
+# keep saying it). On these the front tab is the browser as it is: no user agent, touch or screen it doesn't have, no
+# frames or workers taken over, nothing added to the page. The screen still reaches the phone and the phone's taps still
+# reach the page (as mouse clicks, since the browser has no touch screen). Leaving these hosts brings the phone back.
+PLAIN_HOSTS = ('accounts.google.com',)
+
+
+def plain_page(url):
+    return (urlparse(url or '').hostname or '') in PLAIN_HOSTS
+
+
 # What a long press lands on (x, y): 'text' is selected by PICK; 'field' (not focused) takes the focus and the caret with a
 # click; 'focused' moves the caret there; 'selected' (a field with a selection, say after Select All) keeps it, so Paste
 # replaces it.
@@ -558,6 +570,8 @@ class LiveSession:
         self.lang = None             # the phone's language (hello): the start page's
         self.tap = None              # the finger down now: {'x', 'y', 'at', 'kind'} until it moves away or lifts
         self.children = set()        # sessions of the front tab's other-site frames and workers (emulate_child)
+        self.plain = False           # the front tab is a PLAIN_HOSTS page: shown as the browser it is (attach)
+        self.finger = None           # plain: the finger down now, {'x', 'y', 'moved'}; taps become clicks, drags wheel scrolls
 
     # ---- to the page ----
     def send(self, obj):
@@ -614,6 +628,10 @@ class LiveSession:
                                                     'Page.frameStartedLoading', 'Page.frameStoppedLoading'):
             # Only the page's own frame: an ad or a widget frame loading after the page kept the address bar busy.
             main = params.get('frameId') in (None, self.target)
+            if method == 'Page.frameNavigated':
+                frame = params.get('frame') or {}
+                if not frame.get('parentId') and plain_page(frame.get('url')) != self.plain:
+                    threading.Thread(target=self.switch_if_needed, args=(frame.get('url'),), daemon=True).start()
             if method == 'Page.frameStartedLoading' and main:
                 self.state['loading'] = True
             if method == 'Page.loadEventFired' or (method == 'Page.frameStoppedLoading' and main):
@@ -626,18 +644,39 @@ class LiveSession:
         infos = self.cdp.call('Target.getTargets').get('targetInfos', [])
         return [t for t in infos if t.get('type') == 'page' and not t.get('url', '').startswith(('devtools://', 'chrome-extension://'))]
 
-    def attach(self, target_id):
+    def attach(self, target_id, plain=None, reload=False):
+        """Shows target_id on the phone. plain (None: from the tab's address) shows it as the browser it is (PLAIN_HOSTS);
+        otherwise it is a phone. Detaching the old session is what clears its overrides, so a switch is a new session;
+        reload loads the page again under the new one (its first request still had the old user agent)."""
         old = self.session
         self.session, self.target = None, target_id
         self.agent_tabs.pop(target_id, None)
         if old:
             try: self.cdp.call('Target.detachFromTarget', {'sessionId': old})
             except Exception: pass
+        if plain is None:
+            try: plain = plain_page(self.cdp.call('Target.getTargetInfo', {'targetId': target_id}).get('targetInfo', {}).get('url'))
+            except Exception: plain = False
+        self.plain, self.finger = plain, None
         session = self.cdp.call('Target.attachToTarget', {'targetId': target_id, 'flatten': True})['sessionId']
         self.session = session
         w, h, dpr = self.size
         call = lambda m, p=None: self.cdp.call(m, p, session)
         call('Page.enable')
+        if plain:
+            # Only the size, so the page fits the phone: a desktop window that is phone-sized, not a phone (no mobile, no
+            # screen of its own, no touch). No Runtime.enable, binding or script, no auto-attach.
+            call('Emulation.setDeviceMetricsOverride', {'width': w, 'height': h, 'deviceScaleFactor': dpr, 'mobile': False})
+            self.children = set()
+            self.no_passkey_dialog(session)
+            try: self.cdp.call('Target.activateTarget', {'targetId': target_id})
+            except Exception: pass
+            call('Page.startScreencast', {'format': 'jpeg', 'quality': SCREENCAST_QUALITY, 'maxWidth': int(w * dpr), 'maxHeight': int(h * dpr), 'everyNthFrame': 1})
+            if reload:
+                call('Page.reload', {})
+            self.state['loading'] = bool(reload)
+            self.push_state()
+            return
         call('Emulation.setDeviceMetricsOverride', {'width': w, 'height': h, 'deviceScaleFactor': dpr, 'mobile': True,
                                                      'screenWidth': w, 'screenHeight': h})
         call('Emulation.setTouchEmulationEnabled', {'enabled': True, 'maxTouchPoints': 5})
@@ -658,8 +697,26 @@ class LiveSession:
         try: self.cdp.call('Target.activateTarget', {'targetId': target_id})
         except Exception: pass
         call('Page.startScreencast', {'format': 'jpeg', 'quality': SCREENCAST_QUALITY, 'maxWidth': int(w * dpr), 'maxHeight': int(h * dpr), 'everyNthFrame': 1})
-        self.state['loading'] = False
+        if reload:
+            call('Page.reload', {})
+        self.state['loading'] = bool(reload)
         self.push_state()
+
+    def no_passkey_dialog(self, session):
+        """A passkey request (Google asks for one first) opens Chrome's own dialog, "No passkeys available": it is not
+        part of the page, so the phone never sees it, yet it takes every tap. An empty virtual authenticator answers
+        instead (no passkey here), and the page offers its other ways at once."""
+        try:
+            self.cdp.call('WebAuthn.enable', {'enableUI': False}, session)
+            self.cdp.call('WebAuthn.addVirtualAuthenticator', {'options': {'protocol': 'ctap2', 'transport': 'internal', 'hasResidentKey': True,
+                                                                          'hasUserVerification': True, 'isUserVerified': False}}, session)
+        except Exception as e:
+            sys.stderr.write(f'bridge: live passkeys: {e!r}\n')
+
+    def switch_if_needed(self, url):
+        """The front tab went to or left a PLAIN_HOSTS page: shown again in the other way, the page loaded again."""
+        if self.session and self.target and plain_page(url) != self.plain:
+            self.attach(self.target, plain=plain_page(url), reload=True)
 
     def emulate_child(self, params):
         """The same phone for an other-site frame or a worker as for the page: user agent, touch and screen, before it
@@ -771,6 +828,37 @@ class LiveSession:
         self.cdp.call('Input.dispatchKeyEvent', down, s)
         self.cdp.call('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': key, 'code': code, 'windowsVirtualKeyCode': vk}, s)
 
+    def mouse_touch(self, kind, points):
+        """plain: the browser has no touch screen, so a finger is a mouse. A tap clicks where it went down; a drag scrolls."""
+        mouse = lambda p: self.cdp.call('Input.dispatchMouseEvent', p, self.session, wait=False)
+        p = points[0] if points else None
+        if kind == 'touchStart' and p:
+            try: self.cdp.call('Page.bringToFront', None, self.session, wait=False)
+            except Exception: pass
+            self.look_under(points)
+            self.finger = {'x': p['x'], 'y': p['y'], 'lx': p['x'], 'ly': p['y'], 'moved': len(points) != 1}
+            mouse({'type': 'mouseMoved', 'x': p['x'], 'y': p['y']})
+        elif kind == 'touchMove' and p and self.finger:
+            f = self.finger
+            if abs(p['x'] - f['x']) + abs(p['y'] - f['y']) > 12:
+                f['moved'], self.tap = True, None
+            if f['moved']:
+                mouse({'type': 'mouseWheel', 'x': p['x'], 'y': p['y'], 'deltaX': f['lx'] - p['x'], 'deltaY': f['ly'] - p['y']})
+                f['lx'], f['ly'] = p['x'], p['y']
+        elif kind == 'touchEnd':
+            f, self.finger = self.finger, None
+            tap, self.tap = self.tap, None
+            if f and not f['moved']:
+                for t in ('mousePressed', 'mouseReleased'):
+                    mouse({'type': t, 'x': f['x'], 'y': f['y'], 'button': 'left', 'buttons': 1 if t == 'mousePressed' else 0, 'clickCount': 1})
+                if tap and tap.get('kind'):
+                    self.send({'t': 'hit', 'kind': tap['kind']})
+                elif tap:
+                    tap['ended'] = True
+            self.focus_later(0.35)
+        elif kind == 'touchCancel':
+            self.finger = self.tap = None
+
     def look_under(self, points):
         """A finger went down: looks (off this thread) at what is under it, for the haptic when the tap ends."""
         if len(points) != 1:
@@ -810,6 +898,9 @@ class LiveSession:
             url = search_or_url(msg.get('text'))
             if not url:
                 return False
+            if plain_page(url) != self.plain:
+                self.attach(self.target, plain=plain_page(url))
+                s = self.session
             self.cdp.call('Page.navigate', {'url': url}, s)
         elif op in ('back', 'forward'):
             hist = self.cdp.call('Page.getNavigationHistory', None, s)
@@ -872,8 +963,9 @@ class LiveSession:
                     except Exception: pass
             elif self.session:
                 w, h, dpr = size
-                self.cdp.call('Emulation.setDeviceMetricsOverride', {'width': w, 'height': h, 'deviceScaleFactor': dpr, 'mobile': True,
-                                                                     'screenWidth': w, 'screenHeight': h}, self.session)
+                metrics = {'width': w, 'height': h, 'deviceScaleFactor': dpr, 'mobile': False} if self.plain else \
+                    {'width': w, 'height': h, 'deviceScaleFactor': dpr, 'mobile': True, 'screenWidth': w, 'screenHeight': h}
+                self.cdp.call('Emulation.setDeviceMetricsOverride', metrics, self.session)
                 self.cdp.call('Page.stopScreencast', None, self.session)
                 self.cdp.call('Page.startScreencast', {'format': 'jpeg', 'quality': SCREENCAST_QUALITY, 'maxWidth': int(w * dpr), 'maxHeight': int(h * dpr)}, self.session)
             return
@@ -892,6 +984,8 @@ class LiveSession:
                 return
             points = [{'x': float(p['x']), 'y': float(p['y']), 'id': int(p.get('id', 0)), 'radiusX': 8, 'radiusY': 8, 'force': 1}
                       for p in (msg.get('points') or [])[:5]]
+            if self.plain:
+                return self.mouse_touch(kind, points)
             if kind == 'touchStart':
                 # Input only reaches a tab that is in front; another client (the assistant) may have brought another up.
                 try: self.cdp.call('Page.bringToFront', None, self.session, wait=False)
@@ -1669,7 +1763,7 @@ def agent_do(msg):
 # over the tailnet. The relay passes HTTP requests and WebSockets under /takeover/ in JSON frames (kumomado
 # worker/src/relay.ts). The fleet key lives in STATE/kumomado-key (cloud-browser keeps it with the profile in R2);
 # without one the bridge enrolls and waits for the person to approve its code in the app.
-import ssl
+import ssl, tempfile
 from urllib.request import Request as _Request
 RELAY = os.environ.get('KUMOMADO_RELAY', '').rstrip('/')
 RELAY_NAME = os.environ.get('KUMOMADO_NAME', '')
@@ -1715,41 +1809,62 @@ def relay_post(path, body):
         raise
 
 
+SEAL_NAME = 'cloud-browser'   # the grant's seal key (cloud-keys seal): the fleet key is kept in R2 only encrypted
+
+
+def _grant_s3_raw(method, key, data=None):
+    # The body goes through a file: cloud-keys s3 hands curl its credentials on stdin (curl -K -), so stdin is taken.
+    args = ['cloud-keys', 's3', method, key, '-f']
+    if data is None:
+        out = subprocess.run(args, capture_output=True, timeout=60)
+        return out.stdout if out.returncode == 0 else None
+    fd, path = tempfile.mkstemp(prefix='cloud-browser-')
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+        out = subprocess.run(args + ['--data-binary', '@' + path], capture_output=True, timeout=60)
+        return out.stdout if out.returncode == 0 else None
+    finally:
+        os.unlink(path)
+
+
 def _grant_s3(data=None):
-    """The same object through this environment's grant (cloud-keys s3: the grant's credentials for this bucket only), so
-    an environment without a Cloudflare token of its own keeps its fleet key too. None when there is no such grant."""
+    """The fleet key through this environment's grant (cloud-keys s3: the grant's credentials for this bucket only), sealed
+    with the grant's seal key, so whoever reads the bucket without a grant learns nothing. An unencrypted copy from
+    before 2026-12-04 is read once, written back sealed and deleted. None when there is no such grant or seal key."""
     if not shutil.which('cloud-keys') or '/r2/buckets/' not in RELAY_KEY_R2:
         return None
     bucket, _, rest = RELAY_KEY_R2.split('/r2/buckets/', 1)[1].partition('/objects/')
+    plain, sealed = bucket + '/' + rest, bucket + '/' + rest + '.sealed'
     try:
-        if subprocess.run(['cloud-keys', 'value', 'r2'], capture_output=True, timeout=150).returncode != 0:
+        if subprocess.run(['cloud-keys', 'seal', SEAL_NAME, '--check'], capture_output=True, timeout=150).returncode != 0:
             return None
-        args = ['cloud-keys', 's3', 'PUT' if data else 'GET', bucket + '/' + rest, '-f']
-        out = subprocess.run(args + (['--data-binary', '@-'] if data else []), input=data, capture_output=True, timeout=60)
-        if out.returncode != 0:
+        if data:
+            box = subprocess.run(['cloud-keys', 'seal', SEAL_NAME], input=data, capture_output=True, timeout=60)
+            if box.returncode != 0 or _grant_s3_raw('PUT', sealed, box.stdout) is None:
+                return None
+            _grant_s3_raw('DELETE', plain)
+            return 'ok'
+        box = _grant_s3_raw('GET', sealed)
+        if box is not None:
+            out = subprocess.run(['cloud-keys', 'unseal', SEAL_NAME], input=box, capture_output=True, timeout=60)
+            return out.stdout.decode().strip() if out.returncode == 0 else None
+        old = _grant_s3_raw('GET', plain)
+        if old is None:
             return None
-        return out.stdout.decode().strip() if not data else 'ok'
+        _grant_s3(old.strip())   # write it back sealed (and delete the plain copy)
+        return old.decode().strip()
     except Exception:
         return None
 
 
 def relay_key_r2(data=None):
     """The fleet key kept next to the browser profile in R2 (read, or written when data is given), so the person approves
-    once and later containers connect by themselves. Through the grant when there is one, else the Cloudflare API (in
-    Claude environments the proxy adds the token)."""
+    once and later containers connect by themselves. Only through the grant, sealed: without a grant and its seal key the
+    key is kept in this container alone (never written to R2 in plaintext)."""
     if not RELAY_KEY_R2 or not RELAY_KEY_R2[0].isalnum():
         return None
-    via_grant = _grant_s3(data)
-    if via_grant is not None:
-        return via_grant
-    req = _Request('https://api.cloudflare.com/client/v4/accounts/' + RELAY_KEY_R2, data=data, method='PUT' if data else 'GET',
-                   headers={'Authorization': 'Bearer ' + os.environ.get('CLOUDFLARE_API_TOKEN', 'proxy-injected'),
-                            **({'Content-Type': 'application/octet-stream'} if data else {})})
-    try:
-        with urlopen(req, timeout=20, context=_ssl_context()) as r:
-            return r.read().decode().strip() if not data else 'ok'
-    except Exception:
-        return None
+    return _grant_s3(data)
 
 
 def relay_save_key(key):
