@@ -40,6 +40,8 @@ connects `https://api.kumomado.com/mcp`, the person signs in with their Chekusu 
    changes something with an `expect` that proves it worked. When a step fails, the answer says which, whether it may
    already have acted (`safe_to_retry`), similar controls and the page. Single actions (`snapshot`, `click`, `type`, …)
    are still there for looking around.
+   On a site with a playbook (GitHub, App Store Connect and Apple Developer, Cloudflare, Clerk) the answers add its
+   notes and functions. Call a function in a run as `{"call":"github.issue","args":{"repo":"a/b","number":7}}`.
 3. When the page shows you are signed in, or that you are not, call `browser_signed_in` (`browser`, `site`,
    `signed_in`), so the next task (yours or another agent's) picks right.
 4. When it wants a password, a code, a passkey or a CAPTCHA: `browser_handoff` (`browser`, `reason`). The person's
