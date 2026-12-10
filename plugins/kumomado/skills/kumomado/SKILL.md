@@ -34,7 +34,12 @@ connects `https://api.kumomado.com/mcp`, the person signs in with their Chekusu 
 
 1. `browsers` with `site` set to what the task needs (`github.com`, or the URL). It ranks them: browsers signed in to
    that site first, then one with it open, then any online one. Use the first.
-2. `browser_use` on it: `{"browser":"<name>","action":"navigate","url":"…"}`, then `snapshot`, `click`, `type`, …
+2. `browser_use` on it. Prefer `run`: many steps in one call, only their outcome comes back, e.g.
+   `{"browser":"<name>","action":"run","steps":[{"goto":"github.com/notifications"},{"click":"Done"},{"expect":{"gone":"Done"}}]}`.
+   Targets are visible text, a snapshot ref, or `{role, name}` / `{label}` / `{placeholder}` / `{css}`. End a run that
+   changes something with an `expect` that proves it worked. When a step fails, the answer says which, whether it may
+   already have acted (`safe_to_retry`), similar controls and the page. Single actions (`snapshot`, `click`, `type`, …)
+   are still there for looking around.
 3. When the page shows you are signed in, or that you are not, call `browser_signed_in` (`browser`, `site`,
    `signed_in`), so the next task (yours or another agent's) picks right.
 4. When it wants a password, a code, a passkey or a CAPTCHA: `browser_handoff` (`browser`, `reason`). The person's
@@ -92,7 +97,8 @@ Two ways, both on the same Chrome:
   `{"action":"click","ref":3}`, `{"action":"type","ref":5,"text":"hello","submit":true}`, `{"action":"key","key":"Return"}`,
   `{"action":"scroll","dy":600}`, `{"action":"navigate","url":"https://example.com"}`, `{"action":"back"}`,
   `{"action":"new_tab","url":"…"}`, `{"action":"tabs"}`; add `"tab":"<id>"` to act on a tab that is not in front.
-  Each action prints a fresh snapshot.
+  Each action prints a fresh snapshot. `{"action":"run","steps":[…]}` runs many steps at once, as `browser_use` does
+  (step forms in its tool description: goto, click, fill, select, press, scroll, back, expect, read).
 - **Playwright or any CDP client:** `chromium.connectOverCDP('http://127.0.0.1:9222')` (Python:
   `p.chromium.connect_over_cdp(...)`), or Playwright MCP with `--cdp-endpoint http://127.0.0.1:9222`. Use the
   existing context and page; do not launch another browser, or the person will not see it.

@@ -1642,6 +1642,70 @@ AGENT_SNAPSHOT = r"""(() => {
 AGENT_RECT = r"""((ref) => { const el = document.querySelector(`[data-sbref="${ref}"]`); if (!el) return null;
   el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); const r = el.getBoundingClientRect();
   return { x: r.left + r.width / 2, y: r.top + Math.min(r.height / 2, 20) }; })"""
+# One run (action "run"): many steps in one call, found the way Playwright finds them (text, role and name, label,
+# placeholder, css, or a snapshot ref), so the agent needs no snapshot first and gets back only what it asked for.
+# AGENT_STEP(op, target, arg) runs in the page: find -> {x, y, what} | {error: not_found (similar controls) | covered (by
+# what) | disabled}; read -> {texts}; select -> {picked}; check -> {ok}. Password values are never read.
+AGENT_STEP = r"""((op, t, arg) => {
+  const norm = (s) => String(s ?? '').replace(/\s+/g, ' ').trim(), low = (s) => norm(s).toLowerCase();
+  const vis = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
+  const ACT = 'a[href],button,input:not([type=hidden]),select,textarea,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=option],[role=switch],[role=textbox],[role=combobox],[role=searchbox],[contenteditable=""],[contenteditable=true]';
+  const FIELD = 'input:not([type=hidden]),select,textarea,[role=textbox],[role=combobox],[role=searchbox],[contenteditable=""],[contenteditable=true]';
+  const roleOf = (el) => { const r = el.getAttribute('role'); if (r) return r; const tag = el.tagName.toLowerCase();
+    if (tag === 'a') return 'link'; if (tag === 'button' || tag === 'summary') return 'button'; if (tag === 'select') return 'combobox';
+    if (tag === 'textarea') return 'textbox'; if (/^h[1-6]$/.test(tag)) return 'heading';
+    if (tag === 'input') return ({ checkbox: 'checkbox', radio: 'radio', submit: 'button', button: 'button', reset: 'button', image: 'button', search: 'searchbox' })[el.type] || 'textbox';
+    return el.isContentEditable ? 'textbox' : tag; };
+  const labelOf = (el) => norm(el.getAttribute('aria-label') || (el.getAttribute('aria-labelledby') || '').split(/\s+/).map((id) => document.getElementById(id)?.innerText || '').join(' ') ||
+    el.labels?.[0]?.innerText || el.getAttribute('placeholder') || el.getAttribute('title') || '');
+  const nameOf = (el) => (labelOf(el) || (el.tagName === 'SELECT' ? norm(el.selectedOptions[0]?.text) : norm(el.innerText)) || (['submit', 'button', 'reset'].includes(el.type) ? norm(el.value) : '') || norm(el.getAttribute('alt'))).slice(0, 80);
+  const desc = (el) => `${roleOf(el)} "${nameOf(el)}"`;
+  const all = (sel) => [...document.querySelectorAll(sel)];
+  const want = norm(t.text ?? t.name ?? t.label ?? t.placeholder ?? '');
+  const hits = (s) => t.exact ? low(s) === low(want) : low(s).includes(low(want));
+  if (op === 'check' && t.url != null) return { ok: location.href.includes(t.url) };
+  if (op === 'check' && t.gone != null) return { ok: !low(document.body?.innerText).includes(low(t.gone)) };
+  if (op === 'check' && t.text != null && !t.role) return { ok: low(document.body?.innerText).includes(low(want)) };
+  let found;
+  if (t.ref != null) found = all(`[data-sbref="${Number(t.ref)}"]`);
+  else if (t.css) { try { found = all(t.css); } catch (e) { return { error: 'bad_css', message: String(e.message || e) }; } }
+  else if (t.role) found = all(ACT + ',h1,h2,h3,h4,h5,h6,[role]').filter((el) => roleOf(el) === t.role && (!want || hits(nameOf(el))));
+  else if (t.label != null) found = all(FIELD).filter((el) => hits(labelOf(el)));
+  else if (t.placeholder != null) found = all('[placeholder]').filter((el) => hits(el.getAttribute('placeholder')));
+  else if (t.text != null) {
+    const own = all(ACT).filter((el) => vis(el) && hits(nameOf(el)));   // a control first, then the smallest element with the text
+    found = own.length ? own : all('body *').filter((el) => el.childElementCount < 50 && low(el.textContent).includes(low(want)) &&
+      hits(el.innerText) && ![...el.children].some((c) => hits(c.innerText)));
+  } else return { error: 'bad_target', message: 'a target is a ref, text, role (+name), label, placeholder or css' };
+  found = found.filter(vis);
+  if (want) found.sort((a, b) => (low(nameOf(b)) === low(want)) - (low(nameOf(a)) === low(want)));   // exact names first
+  if (op === 'check') return { ok: !!found[Number.isInteger(t.nth) ? t.nth : 0] };
+  const grams = (s) => { const g = new Set(); for (let i = 0; i < s.length - 1; i++) g.add(s.slice(i, i + 2)); return g; };
+  const similar = () => { const g = grams(low(want));
+    return all(ACT).filter(vis).map((el) => { let n = 0; for (const x of grams(low(nameOf(el)))) if (g.has(x)) n++; return [g.size ? n / g.size : 1, el]; })
+      .filter(([n]) => n >= 0.3).sort((a, b) => b[0] - a[0]).slice(0, 5).map(([, el]) => desc(el)); };
+  const el = found[Number.isInteger(t.nth) ? t.nth : 0];
+  if (!el) return { error: 'not_found', count: found.length, similar: similar() };
+  const value = (e) => e.type === 'password' ? '' : ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.tagName) ? norm(e.value) : norm(e.innerText).slice(0, 2000);
+  if (op === 'read') return { texts: (arg ? found.slice(0, 50) : [el]).map(value) };
+  if (el.disabled || el.getAttribute('aria-disabled') === 'true') return { error: 'disabled', what: desc(el) };
+  if (op === 'select') {
+    if (el.tagName !== 'SELECT') return { error: 'not_select', what: desc(el) };
+    const o = [...el.options].find((o) => low(o.text) === low(arg) || o.value === arg) || [...el.options].find((o) => low(o.text).includes(low(arg)));
+    if (!o) return { error: 'no_option', what: desc(el), similar: [...el.options].slice(0, 10).map((o) => norm(o.text)) };
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(el, o.value);   // so React sees it
+    el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true }));
+    return { what: desc(el), picked: norm(o.text), count: found.length };
+  }
+  el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+  const r = el.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + Math.min(r.height / 2, 20);
+  let hit = document.elementFromPoint(x, y);
+  while (hit && hit.shadowRoot) { const i = hit.shadowRoot.elementFromPoint(x, y); if (!i || i === hit) break; hit = i; }
+  if (hit && hit !== el && !el.contains(hit) && !hit.contains(el) && ![...(el.labels || [])].some((l) => l.contains(hit)))
+    return { error: 'covered', what: desc(el), by: desc(hit).slice(0, 120) + (hit.id ? ` #${hit.id}` : '') };
+  return { x, y, what: desc(el), count: found.length };
+})"""
 
 
 def person_active():
@@ -1654,6 +1718,221 @@ def person_active():
     return None
 
 
+RUN_OPS = ('goto', 'click', 'fill', 'select', 'press', 'scroll', 'back', 'expect', 'read')
+RUN_ACTS = ('goto', 'click', 'fill', 'select', 'press', 'scroll', 'back')   # the ones that change the page
+RUN_MAX_STEPS = 30
+RUN_BUDGET = 12.0   # seconds of steps; every blocking call is cut to what is left, and the page at the end gets 3 more,
+# all inside the 20 s the relay client waits for this bridge (RelayClient.request)
+RUN_READ_MAX = 8000
+
+
+def run_target(t):
+    """A step's target: a snapshot ref (number), text (string), or {text|role,name|label|placeholder|css|ref, exact, nth}."""
+    if isinstance(t, bool):
+        return None
+    if isinstance(t, int):
+        return {'ref': t}
+    if isinstance(t, str) and t.strip():
+        return {'text': t}
+    if isinstance(t, dict):
+        out = {k: t[k] for k in ('ref', 'text', 'role', 'name', 'label', 'placeholder', 'css', 'exact', 'nth', 'url', 'gone') if k in t}
+        return out or None
+    return None
+
+
+def agent_run(cdp, s, click, msg):
+    """Steps in order, stopping at the first that fails. Only what was asked comes back: each step's outcome, what read
+    found, and the page (a snapshot only when it failed or snapshot: true). A failed step says whether it may already have
+    changed the page (safe_to_retry false), so the agent never repeats an order or a post blindly."""
+    steps = msg.get('steps')
+    if not isinstance(steps, list) or not steps or len(steps) > RUN_MAX_STEPS:
+        return {'run': {'ok': False, 'done': [], 'failed': {'step': 0, 'error': f'steps must be a list of 1 to {RUN_MAX_STEPS} steps', 'safe_to_retry': True}}}
+    start, done, read_left = time.time(), [], RUN_READ_MAX
+    left = lambda: RUN_BUDGET - (time.time() - start)
+    soon = lambda cap: max(1.0, min(cap, left() + 1))   # a blocking call never runs far past the budget
+    ev = lambda expr, cap=15: cdp.call('Runtime.evaluate', {'expression': expr, 'returnByValue': True, 'awaitPromise': True}, s, timeout=soon(cap)).get('result', {}).get('value')
+    step_js = lambda op, t, arg=None: ev(f'({AGENT_STEP})({json.dumps(op)}, {json.dumps(t)}, {json.dumps(arg)})')
+
+    def still_ours():
+        busy = person_active()   # again right before input: the person may have taken over while we waited
+        if busy:
+            fail('the person is using this browser' if busy == 'active' else 'the person paused the assistant', code='person_active')
+        return not busy
+
+    def find(op, t, arg=None, wait=3.0):
+        # Like Playwright, wait a moment for the target to show up, be uncovered and enabled.
+        until = time.time() + min(wait, max(0.0, left()))
+        while True:
+            try:
+                r = step_js(op, t, arg) or {'error': 'not_found', 'similar': []}
+            except (RuntimeError, TimeoutError):
+                r = {'error': 'not_found', 'similar': []}   # the page was navigating
+            if 'error' not in r or r['error'] in ('bad_css', 'bad_target', 'not_select', 'no_option') or time.time() >= until:
+                return r
+            time.sleep(0.25)
+
+    def settle(ms=400):
+        time.sleep(ms / 1000)
+        for _ in range(int(min(10.0, max(0.0, left())) / 0.25)):
+            try:
+                if ev('document.readyState') != 'loading':
+                    return
+            except (RuntimeError, TimeoutError):
+                pass
+            time.sleep(0.25)
+
+    result = {'ok': True, 'done': done}
+    cur = {'i': 0, 'op': None, 'acted': False}
+
+    def fail(error, **extra):
+        result.update(ok=False, failed={'step': cur['i'], 'op': cur['op'], 'error': error, 'safe_to_retry': not cur['acted'], **extra})
+    for i, step in enumerate(steps, 1):
+        op = next((k for k in RUN_OPS if k in step), None) if isinstance(step, dict) else None
+        cur.update(i=i, op=op, acted=False)
+        if not op:
+            fail('each step needs one of ' + ', '.join(RUN_OPS))
+            break
+        if left() <= 0:
+            fail(f'out of time ({int(RUN_BUDGET)} s for one run): run the rest in another call')
+            break
+        if op in RUN_ACTS:
+            busy = person_active()
+            if busy:
+                fail('the person is using this browser' if busy == 'active' else 'the person paused the assistant', code='person_active')
+                break
+        arg = step[op]
+        try:
+            if op == 'goto':
+                url = search_or_url(arg if isinstance(arg, str) else '')
+                if not url:
+                    fail('goto needs an http(s) url or words to search')
+                    break
+                cur['acted'] = True
+                cdp.call('Page.navigate', {'url': url}, s, timeout=soon(20))
+                settle()
+                done.append({'step': i, 'op': op, 'url': url})
+            elif op in ('click', 'fill', 'select', 'read'):
+                t = run_target(arg)
+                if not t:
+                    fail(f'{op} needs a target: a ref number, text, or {{role, name}} / {{label}} / {{placeholder}} / {{css}}')
+                    break
+                if op == 'fill' and (not isinstance(step.get('text'), str) or len(step['text']) > 10000):
+                    fail('fill needs text')
+                    break
+                if op == 'read':
+                    r = find('read', t, bool(step.get('all')), wait=1.0)
+                elif op == 'select':
+                    if not isinstance(step.get('option'), str):
+                        fail('select needs option: the text of the choice')
+                        break
+                r = find('find', t) if op != 'read' else r
+                if 'error' in r:
+                    fail(r['error'], **{k: v for k, v in r.items() if k != 'error'})
+                    break
+                if op != 'read' and not still_ours():
+                    break
+                if op == 'select':
+                    # One evaluation that sets the choice, never repeated: from here it may have acted (a save, a submit).
+                    cur['acted'] = True
+                    r = step_js('select', t, step['option']) or {'error': 'the page did not answer'}
+                    if r.get('error') in ('not_select', 'no_option', 'not_found', 'disabled'):
+                        cur['acted'] = False
+                    if 'error' in r:
+                        fail(r['error'], **{k: v for k, v in r.items() if k != 'error'})
+                        break
+                if op == 'read':
+                    texts = []
+                    for x_ in r.get('texts', []):
+                        x_ = x_[:read_left]
+                        read_left -= len(x_)
+                        texts.append(x_)
+                    done.append({'step': i, 'op': op, 'texts': texts})
+                    continue
+                if op == 'select':
+                    done.append({'step': i, 'op': op, 'what': r.get('what'), 'picked': r.get('picked')})
+                    settle(200)
+                    continue
+                cur['acted'] = True
+                click(r)
+                if op == 'fill':
+                    text = step['text']
+                    cdp.call('Input.dispatchKeyEvent', {'type': 'rawKeyDown', 'key': 'a', 'code': 'KeyA', 'windowsVirtualKeyCode': 65, 'modifiers': 2, 'commands': ['selectAll']}, s)
+                    cdp.call('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': 'a', 'code': 'KeyA', 'windowsVirtualKeyCode': 65, 'modifiers': 2}, s)
+                    if text:
+                        cdp.call('Input.insertText', {'text': text}, s)
+                    else:
+                        cdp.call('Input.dispatchKeyEvent', {'type': 'rawKeyDown', 'key': 'Backspace', 'code': 'Backspace', 'windowsVirtualKeyCode': 8}, s)
+                        cdp.call('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': 'Backspace', 'code': 'Backspace', 'windowsVirtualKeyCode': 8}, s)
+                    if step.get('submit'):
+                        cdp.call('Input.dispatchKeyEvent', {'type': 'keyDown', 'key': 'Enter', 'code': 'Enter', 'windowsVirtualKeyCode': 13, 'text': '\r'}, s)
+                        cdp.call('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': 'Enter', 'code': 'Enter', 'windowsVirtualKeyCode': 13}, s)
+                done.append({'step': i, 'op': op, 'what': r.get('what'), **({'matches': r['count']} if r.get('count', 1) > 1 else {})})
+                settle(600 if op == 'click' or step.get('submit') else 150)
+            elif op == 'press':
+                if arg not in CDP_KEYS:
+                    fail('press needs one of ' + ', '.join(sorted(CDP_KEYS)))
+                    break
+                key, code, vk, text = CDP_KEYS[arg]
+                cur['acted'] = True
+                cdp.call('Input.dispatchKeyEvent', {'type': 'keyDown' if text else 'rawKeyDown', 'key': key, 'code': code, 'windowsVirtualKeyCode': vk, **({'text': text} if text else {})}, s)
+                cdp.call('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': key, 'code': code, 'windowsVirtualKeyCode': vk}, s)
+                done.append({'step': i, 'op': op, 'key': arg})
+                settle()
+            elif op == 'scroll':
+                dy = max(-5000, min(5000, int(arg))) if isinstance(arg, (int, float)) and not isinstance(arg, bool) else 600
+                m = ev('({w: innerWidth, h: innerHeight})') or {'w': 400, 'h': 600}
+                cur['acted'] = True
+                cdp.call('Input.dispatchMouseEvent', {'type': 'mouseWheel', 'x': m['w'] / 2, 'y': m['h'] / 2, 'deltaX': 0, 'deltaY': dy}, s)
+                done.append({'step': i, 'op': op, 'dy': dy})
+                time.sleep(0.3)
+            elif op == 'back':
+                hist = cdp.call('Page.getNavigationHistory', None, s)
+                j = hist.get('currentIndex', 0) - 1
+                if j < 0:
+                    fail('there is no page to go back to')
+                    break
+                cur['acted'] = True
+                cdp.call('Page.navigateToHistoryEntry', {'entryId': hist['entries'][j]['id']}, s)
+                settle()
+                done.append({'step': i, 'op': op})
+            elif op == 'expect':
+                t = run_target(arg)
+                if not t:
+                    fail('expect needs text, {url}, {gone} or a target')
+                    break
+                wait = step.get('timeout_ms') if isinstance(step.get('timeout_ms'), (int, float)) else 5000
+                until = time.time() + min(max(0, wait), 15000) / 1000
+                while True:
+                    try:
+                        ok = (step_js('check', t) or {}).get('ok')
+                    except (RuntimeError, TimeoutError):
+                        ok = False
+                    if ok or time.time() >= until or left() <= 0:
+                        break
+                    time.sleep(0.25)
+                if not ok:
+                    fail('expected ' + json.dumps(arg, ensure_ascii=False) + ' did not show up')
+                    break
+                done.append({'step': i, 'op': op, 'ok': True})
+        except (RuntimeError, TimeoutError, ConnectionError, OSError, ValueError, TypeError) as e:
+            fail(f'{type(e).__name__}: {e}'[:300])
+            break
+    end = lambda expr: cdp.call('Runtime.evaluate', {'expression': expr, 'returnByValue': True, 'awaitPromise': True}, s, timeout=3).get('result', {}).get('value')
+    try:
+        page = end('({url: location.href, title: document.title})') or {}
+    except (RuntimeError, TimeoutError):
+        page = {}
+    out = {'run': result, 'url': page.get('url'), 'title': page.get('title')}
+    if not result['ok'] or msg.get('snapshot') is True:
+        try:
+            snap = end(AGENT_SNAPSHOT)
+            if snap:
+                out.update(snap)
+        except (RuntimeError, TimeoutError):
+            out['text'] = '(the page is still loading)'
+    return out
+
+
 def agent_do(msg):
     action = msg.get('action')
     cdp = CDPConnection(lambda *a: None)
@@ -1664,7 +1943,7 @@ def agent_do(msg):
             front = front_page()
             return 200, {'tabs': [{'id': p['targetId'], 'title': p.get('title', '')[:200], 'url': p.get('url', '')[:2048],
                                    'front': bool(front and front.get('id') == p['targetId'])} for p in pages[:20]]}
-        if action in ('click', 'type', 'key', 'scroll', 'navigate', 'back', 'new_tab'):
+        if action in ('click', 'type', 'key', 'scroll', 'navigate', 'back', 'new_tab', 'run'):
             busy = person_active()
             if busy:
                 return 409, {'error': 'the person is using this browser' if busy == 'active' else 'the person paused the assistant',
@@ -1697,6 +1976,9 @@ def agent_do(msg):
                 cdp.call('Input.dispatchMouseEvent', {'type': kind, 'x': p['x'], 'y': p['y'], 'button': 'left' if kind != 'mouseMoved' else 'none',
                                                       'clickCount': 1 if kind != 'mouseMoved' else 0}, s)
                 time.sleep(0.03)
+        if action == 'run':
+            cdp.call('Page.bringToFront', None, s)
+            return 200, {'tab': target, **agent_run(cdp, s, click, msg)}
         if action != 'snapshot':
             # Input reaches only a tab in front (Chrome holds it otherwise); the phone brings its own back on a touch.
             cdp.call('Page.bringToFront', None, s)
