@@ -19,7 +19,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 
-const VERSION = "0.9.15";
+const VERSION = "0.9.16";
 const SLUG = "kumomado";
 const TOOL_PREFIX = "kumomado";
 const API_URL = "https://api.kumomado.com";

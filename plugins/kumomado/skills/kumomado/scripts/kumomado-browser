@@ -30,7 +30,7 @@
 # KUMOMADO_SCREEN (default 1280x800), KUMOMADO_CHROME (a Chrome or Chromium binary to use), KUMOMADO_LINK_TOKEN (a
 # one-time token from browser_link_machine: join the person's account without a code).
 set -o pipefail
-VERSION=0.8.6
+VERSION=0.8.7
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RELAY="${KUMOMADO_RELAY:-https://api.kumomado.com}"; RELAY="${RELAY%/}"
 if [ -n "$KUMOMADO_HOME" ]; then STATE="$KUMOMADO_HOME"; elif [ -d /workspace ] && [ -w /workspace ]; then STATE=/workspace/kumomado; else STATE="$HOME/.kumomado"; fi
@@ -248,7 +248,7 @@ join_account() {   # join_account [TOKEN]: trade a one-time token for this machi
   code=${out##*$'\n'}
   case "$code" in
     200) ;;
-    402) say "the person's plan allows one browser and another is there: they delete it in Kumomado first"; return 1 ;;
+    402) say "the person's free plan keeps one browser and another one ($(json_list browsers <<<"${out%$'\n'*}")) is online now: use that one, or the person deletes it in Kumomado first"; return 1 ;;
     410) say "that token was used or has expired: ask browser_link_machine for a new one"; return 1 ;;
     *) say "could not join the person's account ($code)"; return 1 ;;
   esac
@@ -258,6 +258,10 @@ join_account() {   # join_account [TOKEN]: trade a one-time token for this machi
   # A bridge waiting for an approve code does not look for the key again: restart it so it connects now.
   if bridge_running; then pkill -f -- "bridge.py $STATE"; sleep 1; rm -f "$STATE/kumomado-enroll"; start_bridge; fi
   say "joined the person's Kumomado account"
+  # The free plan keeps one browser: the person's offline ones (e.g. a stopped environment's) were replaced by this one.
+  local replaced; replaced=$(json_list replaced <<<"${out%$'\n'*}")
+  [ -n "$replaced" ] && say "replaced the person's offline browser $replaced (their free plan keeps one browser): tell them this one takes its place in Kumomado"
+  return 0
 }
 
 # ---------- connecting the agent to the person's account (once) ----------
@@ -329,6 +333,10 @@ relay_call() {   # relay_call METHOD PATH [JSON]
 }
 
 json_str() { python3 -I -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$1"; }
+json_list() { python3 -I -c 'import json,sys
+try: v = json.loads(sys.stdin.read() or "{}").get(sys.argv[1])
+except ValueError: v = None
+print(", ".join(str(x) for x in v) if isinstance(v, list) else "")' "$1"; }
 json_get() { python3 -I -c 'import json,sys
 try: v = json.loads(sys.stdin.read() or "{}").get(sys.argv[1])
 except ValueError: v = None
