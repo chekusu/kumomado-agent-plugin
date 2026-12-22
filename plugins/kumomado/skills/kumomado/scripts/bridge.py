@@ -19,7 +19,7 @@
 # It is also Chrome's proxy on 127.0.0.1:6090, for "use my network" (EgressState below): the person's own device as
 # the browser's way online, switched at once from their app.
 # Secrets never go on a command line: plaintext only moves through pipes.
-import base64, hashlib, http.server, json, os, re, secrets, shutil, socket, socketserver, struct, subprocess, sys, threading, time
+import base64, hashlib, http.server, json, os, queue, re, secrets, shutil, socket, socketserver, struct, subprocess, sys, threading, time
 from urllib.parse import urlparse
 from urllib.request import urlopen
 
@@ -551,6 +551,108 @@ SCREENCAST_QUALITY = 82   # frames at the phone's full pixel ratio: text must be
 AGENT_TAB_S = 15
 
 
+# Passkeys (kumomado worker/src/passkey-shim.ts, the same script; a test there compares the two): navigator.credentials in
+# the front tab's top frame becomes a request to PASSKEY_PATH that never leaves the browser. This bridge holds it, asks the
+# person's iPhone through the relay (RelayClient.passkey) and answers it.
+PASSKEY_PATH = '/.well-known/kumomado-passkey'
+PASSKEY_SHIM = r"""(() => {
+  const K = Symbol.for('kumomado.passkeys');
+  if (window !== window.top || !window.isSecureContext || typeof CredentialsContainer === 'undefined' || typeof PublicKeyCredential === 'undefined') return;
+  const P = CredentialsContainer.prototype;
+  if (P[K]) return;
+  Object.defineProperty(P, K, { value: true });
+  const enc = (v) => {
+    if (v == null) return undefined;
+    const u = v instanceof ArrayBuffer ? new Uint8Array(v) : ArrayBuffer.isView(v) ? new Uint8Array(v.buffer, v.byteOffset, v.byteLength) : null;
+    if (!u) return typeof v === 'string' ? v : undefined;
+    let s = ''; for (let i = 0; i < u.length; i++) s += String.fromCharCode(u[i]);
+    return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  };
+  const dec = (s) => {
+    if (typeof s !== 'string') return null;
+    s = s.replace(/-/g, '+').replace(/_/g, '/');
+    const b = atob(s + '='.repeat((4 - s.length % 4) % 4)); const u = new Uint8Array(b.length);
+    for (let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i);
+    return u.buffer;
+  };
+  const fail = (name, message) => new DOMException(message || 'The operation either timed out or was not allowed.', name || 'NotAllowedError');
+  const post = (body, signal) => fetch(location.origin + '/.well-known/kumomado-passkey', { method: 'POST', body: JSON.stringify(body), headers: { 'content-type': 'text/plain' }, credentials: 'omit', cache: 'no-store', signal });
+  const mk = (proto, props) => { const o = Object.create(proto); for (const k in props) Object.defineProperty(o, k, { value: props[k], enumerable: true }); return o; };
+  const ask = async (body, signal) => {
+    if (signal && signal.aborted) throw signal.reason || fail('AbortError', 'aborted');
+    const onAbort = () => { post({ cancel: body.challenge }).catch(() => {}); };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    try {
+      let a;
+      try { a = await (await post(body, signal)).json(); } catch (e) { if (signal && signal.aborted) throw signal.reason || fail('AbortError', 'aborted'); throw fail(); }
+      if (!a || !a.ok) throw fail(a && a.error, a && a.message);
+      return a.credential;
+    } finally { if (signal) signal.removeEventListener('abort', onAbort); }
+  };
+  const credential = (c, response, json, ext) => mk(PublicKeyCredential.prototype, {
+    id: c.credential_id, rawId: dec(c.credential_id), type: 'public-key', authenticatorAttachment: 'platform', response,
+    getClientExtensionResults: () => ext,
+    toJSON: () => ({ id: c.credential_id, rawId: c.credential_id, type: 'public-key', authenticatorAttachment: 'platform', clientExtensionResults: ext, response: json }),
+  });
+  const get = async (o) => {
+    const pk = o.publicKey;
+    const c = await ask({ kind: 'get', rp_id: pk.rpId, challenge: enc(pk.challenge), allow: (pk.allowCredentials || []).map((d) => enc(d.id)).filter(Boolean), user_verification: pk.userVerification }, o.signal);
+    const response = mk(AuthenticatorAssertionResponse.prototype, { clientDataJSON: dec(c.client_data_json), authenticatorData: dec(c.authenticator_data), signature: dec(c.signature), userHandle: c.user_handle ? dec(c.user_handle) : null });
+    return credential(c, response, { clientDataJSON: c.client_data_json, authenticatorData: c.authenticator_data, signature: c.signature, userHandle: c.user_handle || undefined }, {});
+  };
+  const create = async (o) => {
+    const pk = o.publicKey, sel = pk.authenticatorSelection || {}, rp = pk.rp || {}, user = pk.user || {};
+    const c = await ask({ kind: 'create', rp_id: rp.id, rp_name: rp.name, user_handle: enc(user.id), user_name: user.name, user_display_name: user.displayName,
+      challenge: enc(pk.challenge), algs: (pk.pubKeyCredParams || []).map((p) => p.alg), exclude: (pk.excludeCredentials || []).map((d) => enc(d.id)).filter(Boolean),
+      attachment: sel.authenticatorAttachment, resident_key: sel.residentKey, user_verification: sel.userVerification }, o.signal);
+    const transports = c.transports || ['internal', 'hybrid'];
+    const response = mk(AuthenticatorAttestationResponse.prototype, {
+      clientDataJSON: dec(c.client_data_json), attestationObject: dec(c.attestation_object), getTransports: () => transports.slice(),
+      getAuthenticatorData: () => dec(c.authenticator_data), getPublicKey: () => c.public_key ? dec(c.public_key) : null, getPublicKeyAlgorithm: () => c.public_key_algorithm,
+    });
+    const ext = pk.extensions && pk.extensions.credProps ? { credProps: { rk: true } } : {};
+    return credential(c, response, { clientDataJSON: c.client_data_json, attestationObject: c.attestation_object, authenticatorData: c.authenticator_data, transports,
+      publicKey: c.public_key || undefined, publicKeyAlgorithm: c.public_key_algorithm }, ext);
+  };
+  const waitAbort = (signal) => new Promise((_, reject) => {
+    if (!signal) return;
+    if (signal.aborted) return reject(signal.reason || fail('AbortError', 'aborted'));
+    signal.addEventListener('abort', () => reject(signal.reason || fail('AbortError', 'aborted')), { once: true });
+  });
+  const swap = (target, name, apply) => {
+    const d = Object.getOwnPropertyDescriptor(target, name);
+    if (d && typeof d.value === 'function') Object.defineProperty(target, name, { ...d, value: new Proxy(d.value, { apply }) });
+  };
+  swap(P, 'get', (t, self, args) => {
+    const o = args[0];
+    if (!o || !o.publicKey) return Reflect.apply(t, self, args);
+    // Autofill-style sign-in waits for a field to be picked: none here, so it waits until the page gives up.
+    if (o.mediation === 'conditional') return waitAbort(o.signal);
+    return get(o);
+  });
+  swap(P, 'create', (t, self, args) => {
+    const o = args[0];
+    if (!o || !o.publicKey) return Reflect.apply(t, self, args);
+    return create(o);
+  });
+  swap(PublicKeyCredential, 'isUserVerifyingPlatformAuthenticatorAvailable', () => Promise.resolve(true));
+  swap(PublicKeyCredential, 'isConditionalMediationAvailable', () => Promise.resolve(false));
+  swap(PublicKeyCredential, 'getClientCapabilities', () => Promise.resolve({ conditionalCreate: false, conditionalGet: false, hybridTransport: false,
+    passkeyPlatformAuthenticator: true, userVerifyingPlatformAuthenticator: true, relatedOrigins: false }));
+})()"""
+# Two points side by side (x, x + 1) that no frame covers, once the page has loaded; else null.
+OWN_SPOT = '''(() => {
+  if (document.readyState !== "complete") return null;
+  const own = (x, y) => { const e = document.elementFromPoint(x, y); return !!e && !/^(IFRAME|FRAME|OBJECT|EMBED|FENCEDFRAME)$/.test(e.tagName) && !e.shadowRoot; };
+  for (let r = 0; r < 12; r++) for (let c = 0; c < 8; c++) {
+    const x = Math.floor(1 + c * (innerWidth - 4) / 7), y = Math.floor(1 + r * (innerHeight - 4) / 11);
+    if (own(x, y) && own(x + 1, y)) return { x, y };
+  }
+  return null;
+})()'''
+PASSKEY_WAIT = 200   # a little over what the relay gives the person
+
+
 class LiveSession:
     """One page in touch-native mode. Only one at a time: a new one ends the old one."""
 
@@ -571,6 +673,7 @@ class LiveSession:
         self.tap = None              # the finger down now: {'x', 'y', 'at', 'kind'} until it moves away or lifts
         self.children = set()        # sessions of the front tab's other-site frames and workers (emulate_child)
         self.plain = False           # the front tab is a PLAIN_HOSTS page: shown as the browser it is (attach)
+        self.passkeys = {}           # the page's passkey requests waiting for the iPhone: challenge -> threading.Event (set: gave up)
         self.finger = None           # plain: the finger down now, {'x', 'y', 'moved'}; taps become clicks, drags wheel scrolls
 
     # ---- to the page ----
@@ -606,6 +709,8 @@ class LiveSession:
                     self.send({'t': 'agent', 'action': a['a'], 'x': int(a.get('x', 0)), 'y': int(a.get('y', 0)), 'tab': self.target})
             except (ValueError, TypeError, OSError):
                 pass
+        elif method == 'Fetch.requestPaused' and session == self.session:
+            threading.Thread(target=self.passkey, args=(session, params), daemon=True).start()
         elif method == 'Target.attachedToTarget' and session and (session == self.session or session in self.children):
             # A frame from another site (a CAPTCHA such as Cloudflare Turnstile) or a worker of the page: it runs in its
             # own process, where the page's overrides don't reach. Left alone it says "Linux desktop, no touch" while the
@@ -630,6 +735,9 @@ class LiveSession:
             main = params.get('frameId') in (None, self.target)
             if method == 'Page.frameNavigated':
                 frame = params.get('frame') or {}
+                if not frame.get('parentId'):   # the page that asked for a passkey is gone: so is its ask
+                    for gone in list(self.passkeys.values()):
+                        gone.set()
                 if not frame.get('parentId') and plain_page(frame.get('url')) != self.plain:
                     threading.Thread(target=self.switch_if_needed, args=(frame.get('url'),), daemon=True).start()
             if method == 'Page.frameStartedLoading' and main:
@@ -668,7 +776,7 @@ class LiveSession:
             # screen of its own, no touch). No Runtime.enable, binding or script, no auto-attach.
             call('Emulation.setDeviceMetricsOverride', {'width': w, 'height': h, 'deviceScaleFactor': dpr, 'mobile': False})
             self.children = set()
-            self.no_passkey_dialog(session)
+            self.passkeys_on(session)
             try: self.cdp.call('Target.activateTarget', {'targetId': target_id})
             except Exception: pass
             call('Page.startScreencast', {'format': 'jpeg', 'quality': SCREENCAST_QUALITY, 'maxWidth': int(w * dpr), 'maxHeight': int(h * dpr), 'everyNthFrame': 1})
@@ -676,7 +784,10 @@ class LiveSession:
                 call('Page.reload', {})
             self.state['loading'] = bool(reload)
             self.push_state()
+            if not reload:
+                threading.Thread(target=self.unblock, args=(session,), daemon=True).start()
             return
+        self.passkeys_on(session)
         call('Emulation.setDeviceMetricsOverride', {'width': w, 'height': h, 'deviceScaleFactor': dpr, 'mobile': True,
                                                      'screenWidth': w, 'screenHeight': h})
         call('Emulation.setTouchEmulationEnabled', {'enabled': True, 'maxTouchPoints': 5})
@@ -701,17 +812,82 @@ class LiveSession:
             call('Page.reload', {})
         self.state['loading'] = bool(reload)
         self.push_state()
+        if not reload:
+            threading.Thread(target=self.unblock, args=(session,), daemon=True).start()
 
-    def no_passkey_dialog(self, session):
-        """A passkey request (Google asks for one first) opens Chrome's own dialog, "No passkeys available": it is not
-        part of the page, so the phone never sees it, yet it takes every tap. An empty virtual authenticator answers
-        instead (no passkey here), and the page offers its other ways at once."""
+    def passkeys_on(self, session):
+        """Passkeys in this page, answered by the person's iPhone. Chrome's own passkey dialog ("Use your security key") is
+        not part of the page: the phone never sees it, yet it takes every tap. The shim answers the top frame, and
+        WebAuthn.enable keeps the dialog away for the rest (other frames). No virtual authenticator: a site could save a
+        passkey in it that is gone a moment later."""
+        call = lambda m, p: self.cdp.call(m, p, session)
+        for m, p in (('WebAuthn.enable', {'enableUI': False}),
+                     ('Page.addScriptToEvaluateOnNewDocument', {'source': PASSKEY_SHIM}),
+                     ('Fetch.enable', {'patterns': [{'urlPattern': '*' + PASSKEY_PATH, 'requestStage': 'Request'}]})):
+            try: call(m, p)
+            except Exception as e: sys.stderr.write(f'bridge: live passkeys: {m}: {e!r}\n')
+        try: self.cdp.call('Runtime.evaluate', {'expression': PASSKEY_SHIM}, session, wait=False)
+        except Exception: pass
+
+    def unblock(self, session):
+        """The tab may already sit under a dialog of Chrome's own (an agent opened a sign-in that asked for a passkey at
+        once, before this screen was open): nothing the person taps arrives. Then the page is loaded again, now with the
+        iPhone answering. Only when mouse moves do not reach the page (document.hasFocus() can't tell: it says yes)."""
         try:
-            self.cdp.call('WebAuthn.enable', {'enableUI': False}, session)
-            self.cdp.call('WebAuthn.addVirtualAuthenticator', {'options': {'protocol': 'ctap2', 'transport': 'internal', 'hasResidentKey': True,
-                                                                          'hasUserVerification': True, 'isUserVerified': False}}, session)
+            time.sleep(0.5)
+            self.cdp.call('Page.bringToFront', None, session)
+            look = lambda e: self.cdp.call('Runtime.evaluate', {'expression': e, 'returnByValue': True, 'awaitPromise': True}, session, timeout=5).get('result', {}).get('value')
+            for _ in range(2):   # twice: a busy page may miss one
+                # A spot of the page's own: over a frame the frame gets the mouse, not this page. None (all frames): can't tell.
+                spot = look(OWN_SPOT)
+                if not spot:
+                    return
+                for i in (1, 2, 3, 4):
+                    threading.Timer(0.2 * i, lambda x=spot['x'] + i % 2: self.cdp.call('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': x, 'y': spot['y']}, session, wait=False)).start()
+                if look('new Promise((r) => { addEventListener("mousemove", () => r(true), { capture: true, once: true, passive: true }); setTimeout(() => r(false), 1200); })') is not False:
+                    return
+            if self.alive and session == self.session:
+                sys.stderr.write('bridge: live: a dialog holds the page: loading it again\n')
+                self.cdp.call('Page.reload', {}, session)
         except Exception as e:
-            sys.stderr.write(f'bridge: live passkeys: {e!r}\n')
+            sys.stderr.write(f'bridge: live unblock: {e!r}\n')
+
+    def passkey(self, session, params):
+        """One request from the shim: checked (the top frame, its real origin), asked of the iPhone, answered when it is."""
+        def answer(body, status=200):
+            try:
+                self.cdp.call('Fetch.fulfillRequest', {'requestId': params.get('requestId'), 'responseCode': status,
+                              'body': base64.b64encode(json.dumps(body).encode()).decode(),
+                              'responseHeaders': [{'name': 'content-type', 'value': 'application/json'}, {'name': 'cache-control', 'value': 'no-store'}]}, session)
+            except Exception:
+                pass   # the page moved on
+        refused = {'ok': False, 'error': 'NotAllowedError'}
+        try:
+            req = params.get('request') or {}
+            url = urlparse(req.get('url') or '')
+            headers = {k.lower(): v for k, v in (req.get('headers') or {}).items()}
+            # The Origin header is the browser's own word on who asks: a page can't send it for another site.
+            origin = f'{url.scheme}://{url.netloc}'
+            if req.get('method') != 'POST' or url.path != PASSKEY_PATH or headers.get('origin') != origin or params.get('frameId') != self.target:
+                return answer(refused, 403)
+            raw = req.get('postData') or b''.join(base64.b64decode(e.get('bytes') or '') for e in req.get('postDataEntries') or []).decode()
+            body = json.loads(raw)
+            if isinstance(body.get('cancel'), str):
+                gone = self.passkeys.get(body['cancel'])
+                if gone: gone.set()
+                return answer({'ok': True})
+            relay, challenge = EGRESS.relay, body.get('challenge')
+            if not relay or not isinstance(challenge, str):
+                return answer(refused)
+            gone = self.passkeys[challenge] = threading.Event()
+            try:
+                answer(relay.passkey(origin, body, lambda: gone.is_set() or not self.alive or session != self.session) or refused)
+            finally:
+                if self.passkeys.get(challenge) is gone:
+                    del self.passkeys[challenge]
+        except Exception as e:
+            sys.stderr.write(f'bridge: live passkey: {type(e).__name__}\n')
+            answer(refused)
 
     def switch_if_needed(self, url):
         """The front tab went to or left a PLAIN_HOSTS page: shown again in the other way, the page loaded again."""
@@ -1432,7 +1608,9 @@ const liveAsk = (m) => new Promise((resolve) => {
 // The keyboard covers the page, as on the phone's own browser: the app's view gets shorter while it is up, but the
 // remote page keeps its size (no new layout, no redraw). Only the picture moves up, and only as far as the field that has
 // focus needs to stay above the keyboard. Any other change of size (a turn, a new window size) resizes the remote page.
-let sized = null, lift = 0, fieldBottom = null, typing = false;
+// A button under the field (Continue) is often what comes next: the picture moves far enough to show it when there is
+// room, and while the keyboard is up a finger drags the picture (pan) to reach the rest.
+let sized = null, lift = 0, pan = 0, fieldBottom = null, typing = false;
 const hello = () => {
   sized = { w: Math.round(screen.clientWidth), h: Math.round(screen.clientHeight) };
   liveSend({ t: "hello", w: sized.w, h: sized.h, dpr: Math.min(window.devicePixelRatio || 2, 3), lang: (navigator.language || "").slice(0, 35) });
@@ -1445,9 +1623,16 @@ const covered = () => {
   const h = Math.round(screen.clientHeight);
   return h === sized.h || (typing && h < sized.h - 120);
 };
+const panBy = (dy) => {
+  if (!typing || !covered() || screen.clientHeight >= sized.h) return false;
+  const next = Math.max(0, Math.min(lift + dy, sized.h - screen.clientHeight));
+  if (next === lift) return false;
+  pan += next - lift; setLift(); return true;
+};
 const setLift = () => {
   const shown = screen.clientHeight;
-  lift = covered() && fieldBottom != null ? Math.max(0, Math.min(fieldBottom + 24 - shown, sized.h - shown)) : 0;
+  const room = Math.max(24, Math.min(110, shown - 120));
+  lift = covered() ? Math.max(0, Math.min((fieldBottom == null ? 0 : Math.max(0, fieldBottom + room - shown)) + pan, sized.h - shown)) : 0;
   img.style.transform = lift ? `translateY(${-lift}px)` : "";
 };
 new ResizeObserver(() => {
@@ -1474,7 +1659,9 @@ function startLive() {
       delete m.t; livePage = m; host = m.host; tell();
       if (held) { if (m.loading) hold(held, 3000); else release(); }   // a blank page that finished loading is really blank
     } else if (m.t === "focus") {
-      typing = !!m.editable; fieldBottom = typing && typeof m.bottom === "number" ? m.bottom : null; setLift();
+      typing = !!m.editable; const bottom = typing && typeof m.bottom === "number" ? m.bottom : null;
+      if (bottom !== fieldBottom) pan = 0;
+      fieldBottom = bottom; setLift();
       tellApp(m.editable ? { type: "keyboard", show: true, input: m.input || "text", ...(m.autocomplete ? { autocomplete: m.autocomplete } : {}), ...(m.enter ? { enter: m.enter } : {}) } : { type: "keyboard", show: false });
     } else if (m.t === "answer") {
       const r = asks.get(m.id); if (r) { asks.delete(m.id); r(m.value); }
@@ -1528,7 +1715,7 @@ function stopLive() {
 }
 
 // Touches go to the page as they are; moves are sent once per animation frame.
-let movePending = null, moveScheduled = false, pressTimer2 = 0, pressAt = null, longPress = false;
+let movePending = null, moveScheduled = false, pressTimer2 = 0, pressAt = null, longPress = false, dragY = null, panning = false;
 const points = (e) => { const r = screen.getBoundingClientRect(); return [...e.touches].slice(0, 5).map((t) => ({ x: t.clientX - r.left, y: t.clientY - r.top + lift, id: t.identifier })); };
 const flushMove = () => { moveScheduled = false; if (movePending) { liveSend({ t: "touch", type: "touchMove", points: movePending }); movePending = null; } };
 const liveOpts = { capture: true, passive: false };
@@ -1536,7 +1723,7 @@ screen.addEventListener("touchstart", (e) => {
   if (!liveOn) return;
   e.preventDefault(); e.stopImmediatePropagation(); flushMove();
   liveSend({ t: "touch", type: "touchStart", points: points(e) });
-  clearTimeout(pressTimer2); longPress = false;
+  clearTimeout(pressTimer2); longPress = panning = false; dragY = e.touches.length === 1 ? e.touches[0].clientY : null;
   if (e.touches.length === 1 && app.editMenu) {
     const t = e.touches[0], r = screen.getBoundingClientRect();
     pressAt = { x: t.clientX, y: t.clientY, at: { x: t.clientX - r.left, y: t.clientY - r.top + lift }, page: { x: t.pageX, y: t.pageY } };
@@ -1560,6 +1747,13 @@ screen.addEventListener("touchmove", (e) => {
   e.preventDefault(); e.stopImmediatePropagation();
   if (longPress) return;   // the press is over on the device; the finger only lifts now
   if (pressAt) { const t = e.touches[0]; if (!t || Math.hypot(t.clientX - pressAt.x, t.clientY - pressAt.y) > 10) { clearTimeout(pressTimer2); pressAt = null; } }
+  // The keyboard is up: a drag moves the picture first (the page's own touch ends), and the page once there is no more.
+  if (dragY !== null && !pressAt && e.touches.length === 1) {
+    const y = e.touches[0].clientY, moved = panBy(dragY - y);
+    dragY = y;
+    if (moved && !panning) { panning = true; liveSend({ t: "touch", type: "touchCancel", points: [] }); }
+  }
+  if (panning) return;
   movePending = points(e);
   if (!moveScheduled) { moveScheduled = true; requestAnimationFrame(flushMove); }
 }, liveOpts);
@@ -1567,6 +1761,7 @@ const liveEnd = (e) => {
   if (!liveOn) return;
   e.preventDefault(); e.stopImmediatePropagation();
   if (longPress) { if (!e.touches.length) { longPress = false; pressAt = null; } return; }
+  if (panning) { if (!e.touches.length) panning = false; return; }
   flushMove();
   if (e.touches.length) liveSend({ t: "touch", type: "touchMove", points: points(e) });   // one finger of several lifted
   else { clearTimeout(pressTimer2); pressAt = null; liveSend({ t: "touch", type: e.type === "touchcancel" ? "touchCancel" : "touchEnd", points: [] }); }
@@ -2234,6 +2429,7 @@ class RelayClient:
         self.sock = None
         self.wlock = threading.Lock()
         self.channels = {}   # c -> local websocket
+        self.asks = {}       # passkey request id -> queue of the relay's answers
 
     def send(self, obj):
         data = ws_frame(json.dumps(obj, separators=(',', ':')).encode(), mask=True)
@@ -2292,10 +2488,15 @@ class RelayClient:
                     self.drop(c, tell=False)
                 elif t == 'egress':
                     EGRESS.set_token(m)
+                elif t == 'passkey':
+                    waiting = self.asks.get(m.get('id'))
+                    if waiting: waiting.put(m)
         finally:
             alive['on'] = False
             if EGRESS.relay is self:
                 EGRESS.relay = None
+            for waiting in list(self.asks.values()):
+                waiting.put({'ok': False})
             for c in list(self.channels):
                 self.drop(c, tell=False)
             try: self.sock.close()
@@ -2309,6 +2510,26 @@ class RelayClient:
             if tell:
                 try: self.send({'t': 'close', 'c': c})
                 except Exception: pass
+
+    def passkey(self, origin, ask, gone):
+        """Asks the person's iPhone for a passkey through the relay: {'ok': True, 'credential'} | {'ok': False, 'error'?}, or
+        None when the page gave up (gone()) or nobody answered. An older relay says nothing at all: 10 s, then None."""
+        pid, waiting = secrets.token_urlsafe(12), queue.Queue()
+        self.asks[pid] = waiting
+        try:
+            self.send({'t': 'passkey', 'id': pid, 'origin': origin, 'ask': ask})
+            deadline = time.time() + 10
+            while time.time() < deadline and not gone():
+                try: m = waiting.get(timeout=0.5)
+                except queue.Empty: continue
+                if m.get('pending'):
+                    deadline = time.time() + PASSKEY_WAIT
+                    continue
+                return {k: m[k] for k in ('ok', 'credential', 'error', 'message') if k in m}
+            self.send({'t': 'passkey-cancel', 'id': pid})
+            return None
+        finally:
+            self.asks.pop(pid, None)
 
     @staticmethod
     def allowed(path):
