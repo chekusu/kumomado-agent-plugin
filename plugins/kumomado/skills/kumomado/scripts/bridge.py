@@ -657,6 +657,10 @@ OWN_SPOT = '''(() => {
   }
   return null;
 })()'''
+# "Sign in with Google" can ask Chrome itself for the account (FedCM). That chooser is a window of Chrome's own, not part of
+# the page: the phone never sees it, yet it takes every tap (claude.ai's CAPTCHA under it could not be tapped or dragged).
+# Without the interface a site uses its ordinary sign-in page; a chooser that opens anyway is closed (chooser_off).
+NO_CHOOSER = "try { delete window.IdentityCredential; } catch (e) {}"
 PASSKEY_WAIT = 200   # a little over what the relay gives the person
 
 
@@ -719,6 +723,9 @@ class LiveSession:
                 pass
         elif method == 'Fetch.requestPaused' and session == self.session:
             threading.Thread(target=self.passkey, args=(session, params), daemon=True).start()
+        elif method == 'FedCm.dialogShown' and session and (session == self.session or session in self.children):
+            try: self.cdp.call('FedCm.dismissDialog', {'dialogId': params.get('dialogId'), 'triggerCooldown': False}, session, wait=False)
+            except Exception: pass
         elif method == 'Target.attachedToTarget' and session and (session == self.session or session in self.children):
             # A frame from another site (a CAPTCHA such as Cloudflare Turnstile) or a worker of the page: it runs in its
             # own process, where the page's overrides don't reach. Left alone it says "Linux desktop, no touch" while the
@@ -785,6 +792,7 @@ class LiveSession:
             call('Emulation.setDeviceMetricsOverride', {'width': w, 'height': h, 'deviceScaleFactor': dpr, 'mobile': False})
             self.children = set()
             self.passkeys_on(session)
+            self.chooser_off(session)
             try: self.cdp.call('Target.activateTarget', {'targetId': target_id})
             except Exception: pass
             call('Page.startScreencast', {'format': 'jpeg', 'quality': SCREENCAST_QUALITY, 'maxWidth': int(w * dpr), 'maxHeight': int(h * dpr), 'everyNthFrame': 1})
@@ -796,6 +804,7 @@ class LiveSession:
                 threading.Thread(target=self.unblock, args=(session,), daemon=True).start()
             return
         self.passkeys_on(session)
+        self.chooser_off(session)
         call('Emulation.setDeviceMetricsOverride', {'width': w, 'height': h, 'deviceScaleFactor': dpr, 'mobile': True,
                                                      'screenWidth': w, 'screenHeight': h})
         call('Emulation.setTouchEmulationEnabled', {'enabled': True, 'maxTouchPoints': 5})
@@ -836,6 +845,15 @@ class LiveSession:
             except Exception as e: sys.stderr.write(f'bridge: live passkeys: {m}: {e!r}\n')
         try: self.cdp.call('Runtime.evaluate', {'expression': PASSKEY_SHIM}, session, wait=False)
         except Exception: pass
+
+    def chooser_off(self, session):
+        """No account chooser of Chrome's own (NO_CHOOSER). One that is already open is reported too, and closed."""
+        for m, p in (('Page.addScriptToEvaluateOnNewDocument', {'source': NO_CHOOSER}), ('Runtime.evaluate', {'expression': NO_CHOOSER}),
+                     ('FedCm.enable', {'disableRejectionDelay': True})):
+            if session in self.children and m == 'Runtime.evaluate':
+                continue   # a new frame, held until runIfWaitingForDebugger: its document is still to come
+            try: self.cdp.call(m, p, session, wait=False)
+            except Exception as e: sys.stderr.write(f'bridge: live chooser: {m}: {e!r}\n')
 
     def unblock(self, session):
         """The tab may already sit under a dialog of Chrome's own (an agent opened a sign-in that asked for a passkey at
@@ -914,6 +932,7 @@ class LiveSession:
                 except Exception: call('Emulation.setUserAgentOverride', self.ua)
             if kind == 'iframe':
                 call('Emulation.setTouchEmulationEnabled', {'enabled': True, 'maxTouchPoints': 5})
+                self.chooser_off(child)
             if kind in ('iframe', 'worker'):   # their own frames and workers too
                 call('Target.setAutoAttach', {'autoAttach': True, 'waitForDebuggerOnStart': True, 'flatten': True})
         except Exception as e:
