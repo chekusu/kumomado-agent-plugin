@@ -121,8 +121,10 @@ def snapshot():
         return None
     x, y, w, h = view
     scale = min(1.0, 480 / w)   # about 480px wide: a phone-width tile at 3x
-    shot = cdp_call('Page.captureScreenshot', {'format': 'jpeg', 'quality': 55, 'optimizeForSpeed': True,
-                                               'clip': {'x': x, 'y': y, 'width': w, 'height': h, 'scale': scale}}, timeout=6)
+    params = {'format': 'jpeg', 'quality': 55, 'optimizeForSpeed': True}
+    if not live_current['session']:   # a clip resets the phone emulation of the page the person is on (scrollbars, size)
+        params['clip'] = {'x': x, 'y': y, 'width': w, 'height': h, 'scale': scale}
+    shot = cdp_call('Page.captureScreenshot', params, timeout=6)
     try:
         return base64.b64decode(shot['data']) if shot and shot.get('data') else None
     except (ValueError, TypeError):
@@ -532,6 +534,10 @@ def search_or_url(text):
 
 live_lock = threading.Lock()
 live_current = {'session': None}
+# The page's device pixel ratio, whatever the phone's (hello's dpr). With more than 1, Chrome (159) lays a frame from
+# another site out in 1/dpr of its box: of a CAPTCHA only the top left ninth showed and took taps. The screencast sends
+# CSS pixels either way, so nothing gets less sharp.
+LIVE_SCALE = 1
 
 
 # Shared screen (spec 2.5): the assistant's own input in the page, seen from an isolated world. Input from the page's
@@ -1141,10 +1147,9 @@ class LiveSession:
         if t == 'hello':
             try:
                 w, h = int(msg.get('w')), int(msg.get('h'))
-                dpr = float(msg.get('dpr') or 2)
             except (TypeError, ValueError):
                 return
-            size = (max(200, min(w, 1600)), max(200, min(h, 2400)), max(1.0, min(dpr, 3.0)))
+            size = (max(200, min(w, 1600)), max(200, min(h, 2400)), LIVE_SCALE)
             first = self.size is None
             self.size = size
             if isinstance(msg.get('lang'), str):
