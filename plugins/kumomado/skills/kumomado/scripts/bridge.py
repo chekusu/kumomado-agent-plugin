@@ -259,6 +259,7 @@ def blank(url):
 # frames or workers taken over, nothing added to the page. The screen still reaches the phone and the phone's taps still
 # reach the page (as mouse clicks, since the browser has no touch screen). Leaving these hosts brings the phone back.
 PLAIN_HOSTS = ('accounts.google.com',)
+HOLD_TO_DRAG = 0.35   # plain: a finger still for this long before it moves drags instead of scrolling (mouse_touch)
 
 
 def plain_page(url):
@@ -1015,26 +1016,38 @@ class LiveSession:
         return [self.fingers[k] for k in ids]
 
     def mouse_touch(self, kind, points):
-        """plain: the browser has no touch screen, so a finger is a mouse. A tap clicks where it went down; a drag scrolls."""
+        """plain: the browser has no touch screen, so a finger is a mouse. A tap clicks where it went down; a drag
+        scrolls, or, after the finger was held still for a moment, drags what is under it (a CAPTCHA's piece, a slider)."""
         mouse = lambda p: self.cdp.call('Input.dispatchMouseEvent', p, self.session, wait=False)
         p = points[0] if points else None
         if kind == 'touchStart' and p:
+            f = self.finger
+            if f and f['drag']:   # a second finger ends the drag: never a button left down
+                mouse({'type': 'mouseReleased', 'x': f['lx'], 'y': f['ly'], 'button': 'left', 'buttons': 0, 'clickCount': 1})
             try: self.cdp.call('Page.bringToFront', None, self.session, wait=False)
             except Exception: pass
             self.look_under(points)
-            self.finger = {'x': p['x'], 'y': p['y'], 'lx': p['x'], 'ly': p['y'], 'moved': len(points) != 1}
+            self.finger = {'x': p['x'], 'y': p['y'], 'lx': p['x'], 'ly': p['y'], 'moved': len(points) != 1, 'at': time.time(), 'drag': False}
             mouse({'type': 'mouseMoved', 'x': p['x'], 'y': p['y']})
         elif kind == 'touchMove' and p and self.finger:
             f = self.finger
             if abs(p['x'] - f['x']) + abs(p['y'] - f['y']) > 12:
+                if not f['moved'] and time.time() - f['at'] >= HOLD_TO_DRAG:
+                    f['drag'] = True
+                    mouse({'type': 'mousePressed', 'x': f['x'], 'y': f['y'], 'button': 'left', 'buttons': 1, 'clickCount': 1})
                 f['moved'], self.tap = True, None
-            if f['moved']:
+            if f['drag']:
+                mouse({'type': 'mouseMoved', 'x': p['x'], 'y': p['y'], 'button': 'left', 'buttons': 1})
+                f['lx'], f['ly'] = p['x'], p['y']
+            elif f['moved']:
                 mouse({'type': 'mouseWheel', 'x': p['x'], 'y': p['y'], 'deltaX': f['lx'] - p['x'], 'deltaY': f['ly'] - p['y']})
                 f['lx'], f['ly'] = p['x'], p['y']
         elif kind == 'touchEnd':
             f, self.finger = self.finger, None
             tap, self.tap = self.tap, None
-            if f and not f['moved']:
+            if f and f['drag']:
+                mouse({'type': 'mouseReleased', 'x': f['lx'], 'y': f['ly'], 'button': 'left', 'buttons': 0, 'clickCount': 1})
+            elif f and not f['moved']:
                 for t in ('mousePressed', 'mouseReleased'):
                     mouse({'type': t, 'x': f['x'], 'y': f['y'], 'button': 'left', 'buttons': 1 if t == 'mousePressed' else 0, 'clickCount': 1})
                 if tap and tap.get('kind'):
@@ -1043,7 +1056,9 @@ class LiveSession:
                     tap['ended'] = True
             self.focus_later(0.35)
         elif kind == 'touchCancel':
-            self.finger = self.tap = None
+            f, self.finger, self.tap = self.finger, None, None
+            if f and f['drag']:
+                mouse({'type': 'mouseReleased', 'x': f['lx'], 'y': f['ly'], 'button': 'left', 'buttons': 0, 'clickCount': 1})
 
     def look_under(self, points):
         """A finger went down: looks (off this thread) at what is under it, for the haptic when the tap ends."""
@@ -1738,26 +1753,15 @@ screen.addEventListener("touchstart", (e) => {
   if (e.touches.length === 1 && app.editMenu) {
     const t = e.touches[0], r = screen.getBoundingClientRect();
     pressAt = { x: t.clientX, y: t.clientY, at: { x: t.clientX - r.left, y: t.clientY - r.top + lift }, page: { x: t.pageX, y: t.pageY } };
-    // A finger held still is a long press, as on the phone: the device's touch ends there and the bridge selects what is
-    // under it (a word, or all of a user-select: all element; a field takes the caret), then the edit menu opens.
-    pressTimer2 = setTimeout(() => {
-      if (!pressAt) return;
-      longPress = true;
-      const page = pressAt.page;
-      liveSend({ t: "touch", type: "touchCancel", points: [] });
-      // A field that takes the focus now brings the keyboard up, which would close a menu opened at once: the menu
-      // waits for it. Anywhere else (or a field already focused) it opens straight away.
-      liveAsk({ t: "select", x: pressAt.at.x, y: pressAt.at.y }).then((under) => {
-        setTimeout(() => tellApp({ type: "press", x: page.x, y: page.y }), under === "field" ? 700 : 0);
-      });
-    }, 550);
+    // A finger held still is a long press only once it lifts (liveEnd): until then it may still be about to drag what is
+    // under it (a CAPTCHA's piece, a slider, a map), so the page keeps the touch.
+    pressTimer2 = setTimeout(() => { longPress = !!pressAt; }, 550);
   } else pressAt = null;
 }, liveOpts);
 screen.addEventListener("touchmove", (e) => {
   if (!liveOn) return;
   e.preventDefault(); e.stopImmediatePropagation();
-  if (longPress) return;   // the press is over on the device; the finger only lifts now
-  if (pressAt) { const t = e.touches[0]; if (!t || Math.hypot(t.clientX - pressAt.x, t.clientY - pressAt.y) > 10) { clearTimeout(pressTimer2); pressAt = null; } }
+  if (pressAt) { const t = e.touches[0]; if (!t || Math.hypot(t.clientX - pressAt.x, t.clientY - pressAt.y) > 10) { clearTimeout(pressTimer2); pressAt = null; longPress = false; } }
   // The keyboard is up: a drag moves the picture first (the page's own touch ends), and the page once there is no more.
   if (dragY !== null && !pressAt && e.touches.length === 1) {
     const y = e.touches[0].clientY, moved = panBy(dragY - y);
@@ -1771,7 +1775,20 @@ screen.addEventListener("touchmove", (e) => {
 const liveEnd = (e) => {
   if (!liveOn) return;
   e.preventDefault(); e.stopImmediatePropagation();
-  if (longPress) { if (!e.touches.length) { longPress = false; pressAt = null; } return; }
+  if (longPress && pressAt && !e.touches.length && e.type === "touchend") {
+    // Held still and lifted: the page's touch ends without a tap, and the bridge selects what is under it (a word, or all
+    // of a user-select: all element; a field takes the caret), then the edit menu opens.
+    const { at, page } = pressAt;
+    longPress = false; pressAt = null; movePending = null;
+    liveSend({ t: "touch", type: "touchCancel", points: [] });
+    // A field that takes the focus now brings the keyboard up, which would close a menu opened at once: the menu
+    // waits for it. Anywhere else (or a field already focused) it opens straight away.
+    liveAsk({ t: "select", x: at.x, y: at.y }).then((under) => {
+      setTimeout(() => tellApp({ type: "press", x: page.x, y: page.y }), under === "field" ? 700 : 0);
+    });
+    return;
+  }
+  longPress = false;
   if (panning) { if (!e.touches.length) panning = false; return; }
   flushMove();
   if (e.touches.length) liveSend({ t: "touch", type: "touchMove", points: points(e) });   // one finger of several lifted
