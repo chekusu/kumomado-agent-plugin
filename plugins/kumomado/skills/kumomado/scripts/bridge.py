@@ -671,6 +671,7 @@ class LiveSession:
         self.agent_tabs = {}         # tabs the assistant changed lately: target id -> time
         self.lang = None             # the phone's language (hello): the start page's
         self.tap = None              # the finger down now: {'x', 'y', 'at', 'kind'} until it moves away or lifts
+        self.fingers = {}            # the phone's touch identifiers now down -> the small ids Chrome is told (finger_ids)
         self.children = set()        # sessions of the front tab's other-site frames and workers (emulate_child)
         self.plain = False           # the front tab is a PLAIN_HOSTS page: shown as the browser it is (attach)
         self.passkeys = {}           # the page's passkey requests waiting for the iPhone: challenge -> threading.Event (set: gave up)
@@ -1004,6 +1005,15 @@ class LiveSession:
         self.cdp.call('Input.dispatchKeyEvent', down, s)
         self.cdp.call('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': key, 'code': code, 'windowsVirtualKeyCode': vk}, s)
 
+    def finger_ids(self, ids):
+        """Small ids for the fingers now down. An iPhone's touch identifiers can be negative (-1991038459), and Chrome
+        refuses the whole touch for one: the tap was lost. A finger keeps its id for as long as it is down."""
+        self.fingers = {k: n for k, n in self.fingers.items() if k in ids}
+        for k in ids:
+            if k not in self.fingers:
+                self.fingers[k] = min(set(range(len(self.fingers) + 1)) - set(self.fingers.values()))
+        return [self.fingers[k] for k in ids]
+
     def mouse_touch(self, kind, points):
         """plain: the browser has no touch screen, so a finger is a mouse. A tap clicks where it went down; a drag scrolls."""
         mouse = lambda p: self.cdp.call('Input.dispatchMouseEvent', p, self.session, wait=False)
@@ -1158,8 +1168,9 @@ class LiveSession:
             kind = msg.get('type')
             if kind not in ('touchStart', 'touchMove', 'touchEnd', 'touchCancel'):
                 return
-            points = [{'x': float(p['x']), 'y': float(p['y']), 'id': int(p.get('id', 0)), 'radiusX': 8, 'radiusY': 8, 'force': 1}
-                      for p in (msg.get('points') or [])[:5]]
+            down = (msg.get('points') or [])[:5]
+            points = [{'x': float(p['x']), 'y': float(p['y']), 'id': n, 'radiusX': 8, 'radiusY': 8, 'force': 1}
+                      for p, n in zip(down, self.finger_ids([p.get('id', 0) for p in down]))]
             if self.plain:
                 return self.mouse_touch(kind, points)
             if kind == 'touchStart':
