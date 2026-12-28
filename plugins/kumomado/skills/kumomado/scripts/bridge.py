@@ -132,7 +132,7 @@ def snapshot():
 
 
 # A focused field, through shadow roots and same-origin frames (many sign-ins sit in a frame); a cross-origin frame is
-# never one. The same scripts as cloud-live.ts (EDITABLE, FIELD, FOCUS).
+# never one (LiveSession.focus_info and find_field ask that frame itself). The same scripts as cloud-live.ts (EDITABLE, FIELD, FOCUS).
 EDITABLE = "(() => { let e = document.activeElement; for (let i = 0; i < 8 && e; i++) { if (e.shadowRoot && e.shadowRoot.activeElement) { e = e.shadowRoot.activeElement; continue; } if (e.tagName === 'IFRAME' || e.tagName === 'FRAME') { let d = null; try { d = e.contentDocument; } catch (_) { d = null; } if (d && d.activeElement && d.activeElement !== d.body) { e = d.activeElement; continue; } } break; } if (!e) return false; if (e.isContentEditable) return true; if (e.tagName === 'TEXTAREA') return !e.readOnly && !e.disabled; if (e.tagName !== 'INPUT') return false; const t = (e.type || 'text').toLowerCase(); return !e.readOnly && !e.disabled && !['button','checkbox','color','file','hidden','image','radio','range','reset','submit'].includes(t); })()"
 
 
@@ -227,6 +227,8 @@ def phone_user_agent(product):
                                   'platform': 'Android', 'platformVersion': '14.0.0', 'architecture': '', 'model': 'Pixel 8',
                                   'mobile': True, 'bitness': '', 'wow64': False}}
 FOCUS = "(() => { let e = document.activeElement; for (let i = 0; i < 8 && e; i++) { if (e.shadowRoot && e.shadowRoot.activeElement) { e = e.shadowRoot.activeElement; continue; } if (e.tagName === 'IFRAME' || e.tagName === 'FRAME') { let d = null; try { d = e.contentDocument; } catch (_) { d = null; } if (d && d.activeElement && d.activeElement !== d.body) { e = d.activeElement; continue; } } break; } const ok = (() => { let e = document.activeElement; for (let i = 0; i < 8 && e; i++) { if (e.shadowRoot && e.shadowRoot.activeElement) { e = e.shadowRoot.activeElement; continue; } if (e.tagName === 'IFRAME' || e.tagName === 'FRAME') { let d = null; try { d = e.contentDocument; } catch (_) { d = null; } if (d && d.activeElement && d.activeElement !== d.body) { e = d.activeElement; continue; } } break; } if (!e) return false; if (e.isContentEditable) return true; if (e.tagName === 'TEXTAREA') return !e.readOnly && !e.disabled; if (e.tagName !== 'INPUT') return false; const t = (e.type || 'text').toLowerCase(); return !e.readOnly && !e.disabled && !['button','checkbox','color','file','hidden','image','radio','range','reset','submit'].includes(t); })(); if (!ok) return {editable: false}; const t = e.isContentEditable || e.tagName === 'TEXTAREA' ? 'text' : (e.type || 'text').toLowerCase(); let bottom = null; try { bottom = e.getBoundingClientRect().bottom; let w = e.ownerDocument.defaultView; for (let i = 0; i < 8 && w && w.frameElement; i++) { bottom += w.frameElement.getBoundingClientRect().top; w = w.parent; } bottom = Math.round(bottom); } catch (_) { bottom = null; } return {editable: true, input: ['email','url','number','tel','search','password'].includes(t) ? t : 'text', autocomplete: (e.getAttribute('autocomplete') || '').slice(0, 64) || null, enter: e.getAttribute('enterkeyhint') || null, bottom}; })()"
+# The top of the focused frame of another origin (CSS px from the top of the page), else null: its field is asked of the frame.
+FRAME_TOP = "(() => { let e = document.activeElement; for (let i = 0; i < 8 && e; i++) { if (e.shadowRoot && e.shadowRoot.activeElement) { e = e.shadowRoot.activeElement; continue; } if (e.tagName === 'IFRAME' || e.tagName === 'FRAME') { let d = null; try { d = e.contentDocument; } catch (_) { d = null; } if (d && d.activeElement && d.activeElement !== d.body) { e = d.activeElement; continue; } if (d) return null; let top = e.getBoundingClientRect().top; try { let w = e.ownerDocument.defaultView; for (let i = 0; i < 8 && w && w.frameElement; i++) { top += w.frameElement.getBoundingClientRect().top; w = w.parent; } } catch (_) {} return Math.round(top); } break; } return null; })()"
 # What is under a finger at (X, Y): 'link', 'control' (anything else that reacts to a tap) or null. The page turns a
 # tap on one into a haptic on the phone ({"t":"hit"}), since the frame showing what the tap did comes a moment later.
 HIT = ("((X, Y) => { let e = document.elementFromPoint(X, Y);"
@@ -361,13 +363,19 @@ def site_of(host):
     return '.'.join(l[-min(n, len(l)):])
 
 
+# Sites whose sign-in is a frame of the same company's other site: iCloud's is Apple's. Exact origins only.
+SIGN_IN_FRAMES = {'icloud.com': ('https://idmsa.apple.com',), 'icloud.com.cn': ('https://idmsa.apple.com', 'https://idmsa.apple.com.cn')}
+
+
 def same_site(url, origin):
-    """An https frame of the same site as the page the key was made for: a sign-in form in its own frame (Apple's)."""
+    """An https frame of the same site as the page the key was made for (a sign-in form in its own frame, as Apple's), or
+    the page's known sign-in frame (SIGN_IN_FRAMES)."""
     o = origin_of(url)
     if not o or not o.startswith('https://'):
         return False
     site = site_of(urlparse(o).hostname)
-    return bool(site) and site == site_of(urlparse(origin).hostname)
+    page = site_of(urlparse(origin).hostname)
+    return bool(site) and (site == page or o in SIGN_IN_FRAMES.get(page, ()))
 
 
 IN_FRAME = "(() => { const a = document.activeElement; if (!a || (a.tagName !== 'IFRAME' && a.tagName !== 'FRAME')) return false; try { return !a.contentDocument; } catch (_) { return true; } })()"
@@ -416,12 +424,13 @@ def find_field(page, kind, origin):
                 found = value({'expression': expression, 'contextId': ctx}, s)
                 if found in ('ok', 'skip'):
                     return found
-            ids = {f.get('id') for f in frames}
-            for t in cdp.call('Target.getTargets').get('targetInfos', [])[:50]:
-                # An out-of-process frame's target id is its frame id: only this page's frames.
-                if t.get('type') != 'iframe' or t.get('targetId') not in ids or not same_site(t.get('url'), origin):
+            for t in cdp.call('Target.getTargets').get('targetInfos', []):
+                if t.get('type') != 'iframe' or not same_site(t.get('url'), origin):
                     continue
                 try:
+                    # An out-of-process frame's target id is its frame id. It is not in the page's frame tree, but the
+                    # page knows its <iframe>: a frame of another tab fails here.
+                    cdp.call('DOM.getFrameOwner', {'frameId': t['targetId']}, s)
                     fs = cdp.call('Target.attachToTarget', {'targetId': t['targetId'], 'flatten': True})['sessionId']
                 except Exception:
                     continue
@@ -1106,13 +1115,59 @@ class LiveSession:
                 except Exception: pass
         threading.Thread(target=run, daemon=True).start()
 
+    def focus_info(self):
+        """FOCUS of the page, or of the frame of another origin that has the focus (iCloud's sign-in is idmsa.apple.com):
+        without it the phone is told no field was tapped, and its keyboard stays away."""
+        info = self.evaluate(FOCUS) or {'editable': False}
+        if info.get('editable'):
+            return info
+        top = self.evaluate(FRAME_TOP)
+        if top is None:
+            return info
+        # The frames that have the focus are one chain, each inside the one before: the field is in the last, and its
+        # place on the page is its own plus the places of all the frames around it. A frame its parent can look into
+        # (frameElement) is part of the parent's answer already.
+        inside = f'(document.hasFocus() && !window.frameElement ? {{focus: {FOCUS}, top: {FRAME_TOP}}} : null)'
+        fields, tops = [], [top]
+
+        def ask(session, **where):
+            try:
+                found = self.cdp.call('Runtime.evaluate', {'expression': inside, 'returnByValue': True, **where}, session, timeout=2).get('result', {}).get('value')
+            except Exception:   # a worker, or a frame that just went away
+                return
+            if isinstance(found, dict):
+                if (found.get('focus') or {}).get('editable'):
+                    fields.append(found['focus'])
+                elif found.get('top') is not None:
+                    tops.append(found['top'])
+        for child in list(self.children)[:20]:   # frames in a process of their own
+            ask(child)
+        frames = []
+
+        def walk(n):
+            for c in (n or {}).get('childFrames') or []:
+                frames.append((c.get('frame') or {}).get('id'))
+                walk(c)
+        walk(self.cdp.call('Page.getFrameTree', None, self.session).get('frameTree'))
+        for f in frames[:20]:   # frames in the page's process (another subdomain of the same site)
+            try:
+                world = self.cdp.call('Page.createIsolatedWorld', {'frameId': f, 'worldName': 'sandbank-focus'}, self.session, timeout=2).get('executionContextId')
+            except Exception:
+                continue
+            ask(self.session, contextId=world)
+        if not fields:
+            return info
+        if isinstance(fields[0].get('bottom'), (int, float)):
+            fields[0]['bottom'] += sum(tops)
+        return fields[0]
+
     def focus_later(self, delay):
         def run():
             time.sleep(delay)
             if not self.alive or not self.session:
                 return
             try:
-                info = self.evaluate(FOCUS) or {'editable': False}
+                info = self.focus_info()
                 self.send({'t': 'focus', **info})
             except Exception:
                 pass
